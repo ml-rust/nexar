@@ -194,6 +194,12 @@ pub fn generate_self_signed_cert() -> Result<(
     Ok((cert_der, key_der))
 }
 
+/// Explicit `ring`-backed crypto provider for all TLS builders.
+#[allow(deprecated)] // rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum kx; nexar keeps ring to avoid aws-lc-sys.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Build a `ServerConfig` for the seed's bootstrap listener (no client auth).
 ///
 /// Used only during cluster formation. All mesh connections use
@@ -202,7 +208,9 @@ pub fn make_server_config(
     cert: rustls::pki_types::CertificateDer<'static>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<quinn::ServerConfig> {
-    let mut tls_config = rustls::ServerConfig::builder()
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| NexarError::Tls(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .map_err(|e| NexarError::Tls(e.to_string()))?;
@@ -230,11 +238,17 @@ pub fn make_server_config_mtls(
         .add(ca_cert.clone())
         .map_err(|e| NexarError::Tls(format!("add CA to root store: {e}")))?;
 
-    let client_verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-        .build()
-        .map_err(|e| NexarError::Tls(format!("build client verifier: {e}")))?;
+    let provider = crypto_provider();
+    let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(root_store),
+        Arc::clone(&provider),
+    )
+    .build()
+    .map_err(|e| NexarError::Tls(format!("build client verifier: {e}")))?;
 
-    let mut tls_config = rustls::ServerConfig::builder()
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| NexarError::Tls(e.to_string()))?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(vec![cert], key)
         .map_err(|e| NexarError::Tls(e.to_string()))?;
@@ -254,7 +268,9 @@ pub fn make_server_config_mtls(
 /// Used only for the initial worker→seed connection during cluster formation.
 /// All mesh connections use [`make_client_config_mtls`] instead.
 pub fn make_bootstrap_client_config() -> Result<quinn::ClientConfig> {
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| NexarError::Tls(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
         .with_no_client_auth();
@@ -282,7 +298,9 @@ pub fn make_client_config_mtls(
         .add(ca_cert.clone())
         .map_err(|e| NexarError::Tls(format!("add CA to root store: {e}")))?;
 
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| NexarError::Tls(e.to_string()))?
         .with_root_certificates(root_store)
         .with_client_auth_cert(vec![cert], key)
         .map_err(|e| NexarError::Tls(e.to_string()))?;
@@ -343,7 +361,7 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -364,11 +382,17 @@ pub fn make_bulk_tls_server_config(
         .add(ca_cert.clone())
         .map_err(|e| NexarError::Tls(format!("bulk TLS: add CA to root store: {e}")))?;
 
-    let client_verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-        .build()
-        .map_err(|e| NexarError::Tls(format!("bulk TLS: build client verifier: {e}")))?;
+    let provider = crypto_provider();
+    let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(root_store),
+        Arc::clone(&provider),
+    )
+    .build()
+    .map_err(|e| NexarError::Tls(format!("bulk TLS: build client verifier: {e}")))?;
 
-    let mut tls_config = rustls::ServerConfig::builder()
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| NexarError::Tls(format!("bulk TLS server config: {e}")))?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(vec![cert], key)
         .map_err(|e| NexarError::Tls(format!("bulk TLS server config: {e}")))?;
@@ -391,7 +415,9 @@ pub fn make_bulk_tls_client_config(
         .add(ca_cert.clone())
         .map_err(|e| NexarError::Tls(format!("bulk TLS: add CA to root store: {e}")))?;
 
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| NexarError::Tls(format!("bulk TLS client config: {e}")))?
         .with_root_certificates(root_store)
         .with_client_auth_cert(vec![cert], key)
         .map_err(|e| NexarError::Tls(format!("bulk TLS client config: {e}")))?;
