@@ -26,6 +26,10 @@ pub(crate) const SHUTDOWN_CODE: u32 = 0x4e58_0001;
 pub(crate) const DROP_CODE: u32 = 0x4e58_0002;
 /// The byte that says "this side is done".
 const DONE: u8 = 0xD0;
+/// Spanning-tree barrier bytes used in sparse topologies so no relay link
+/// closes while another rank is still finishing its last operation.
+const RELEASE_UP: u8 = 0xD1;
+const RELEASE_DOWN: u8 = 0xD2;
 /// Longest wait for close frames to leave the endpoint.
 const CLOSE_FLUSH: Duration = Duration::from_secs(1);
 
@@ -119,22 +123,95 @@ impl NexarClient {
                     .ok()
                     .flatten()
                     .map(|t| Arc::clone(&*t));
-                (self.resolve_rank(rank), peer.conn.clone(), sidecar)
+                (rank, peer.conn.clone(), sidecar)
             })
             .collect();
 
-        let results =
-            futures::future::join_all(peers.into_iter().map(|(rank, conn, sidecar)| async move {
-                if let Some(sidecar) = sidecar
-                    && let Err(e) = sidecar.shutdown().await
-                {
-                    tracing::debug!(peer = rank, "sidecar shutdown: {e}");
+        let sparse = self.routing_table.is_some();
+        let results = if sparse {
+            let mut exchanged =
+                futures::future::join_all(peers.iter().map(|(rank, conn, sidecar)| {
+                    let sidecar = sidecar.clone();
+                    let conn = conn.clone();
+                    let rank = *rank;
+                    async move {
+                        if let Some(sidecar) = sidecar
+                            && let Err(e) = sidecar.shutdown().await
+                        {
+                            tracing::debug!(peer = rank, "sidecar shutdown: {e}");
+                        }
+                        let done = tokio::time::timeout_at(deadline, open_done(&conn)).await;
+                        (rank, conn, done)
+                    }
+                }))
+                .await;
+
+            let mut streams = std::collections::HashMap::new();
+            let mut out = Vec::with_capacity(exchanged.len());
+            let mut all_ok = true;
+            for (rank, conn, done) in exchanged.drain(..) {
+                let resolved = self.resolve_rank(rank);
+                match done {
+                    Ok(Ok(Some(pair))) => {
+                        streams.insert(rank, pair);
+                        out.push((resolved, Ok(Ok(()))));
+                    }
+                    Ok(Ok(None)) => {
+                        out.push((resolved, Ok(Ok(()))));
+                    }
+                    Ok(Err(e)) => {
+                        all_ok = false;
+                        out.push((resolved, Ok(Err(e))));
+                    }
+                    Err(e) => {
+                        all_ok = false;
+                        out.push((resolved, Err(e)));
+                    }
                 }
-                let done = tokio::time::timeout_at(deadline, exchange_done(&conn)).await;
+                let _ = conn;
+            }
+
+            if all_ok {
+                let tree = crate::cluster::sparse::build_spanning_tree(
+                    &self.config.topology,
+                    0,
+                    self.world_size,
+                );
+                let parent = tree.parent.get(&self.rank).copied();
+                let children = tree.children.get(&self.rank).cloned().unwrap_or_default();
+                if let Some((failed_rank, err)) =
+                    tree_release(parent, &children, &mut streams, deadline).await
+                {
+                    let resolved = self.resolve_rank(failed_rank);
+                    if let Some(entry) = out.iter_mut().find(|(r, _)| *r == resolved) {
+                        entry.1 = err;
+                    }
+                }
+            }
+
+            for (_, (mut send, _)) in streams {
+                let _ = send.finish();
+            }
+            for (_, conn, _) in &peers {
                 conn.close(VarInt::from_u32(SHUTDOWN_CODE), b"shutdown");
-                (rank, done)
+            }
+            out
+        } else {
+            futures::future::join_all(peers.into_iter().map(|(rank, conn, sidecar)| {
+                let resolved = self.resolve_rank(rank);
+                async move {
+                    if let Some(sidecar) = sidecar
+                        && let Err(e) = sidecar.shutdown().await
+                    {
+                        tracing::debug!(peer = resolved, "sidecar shutdown: {e}");
+                    }
+                    let done = tokio::time::timeout_at(deadline, exchange_done(&conn)).await;
+                    conn.close(VarInt::from_u32(SHUTDOWN_CODE), b"shutdown");
+                    (resolved, done)
+                }
             }))
-            .await;
+            .await
+        };
 
         let flush_until = deadline.min(Instant::now() + CLOSE_FLUSH);
         let endpoints = self.mesh.endpoints();
@@ -191,6 +268,96 @@ impl std::fmt::Display for DoneError {
     }
 }
 
+async fn read_signal(
+    recv: &mut quinn::RecvStream,
+    expected: u8,
+) -> std::result::Result<(), DoneError> {
+    let mut byte = [0u8; 1];
+    match recv.read_exact(&mut byte).await {
+        Ok(()) if byte[0] == expected => Ok(()),
+        Ok(()) => Err(DoneError::BadSignal(format!(
+            "expected byte {expected:#04x}, got {:#04x}",
+            byte[0]
+        ))),
+        Err(quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(e))) => {
+            Err(DoneError::Lost(e))
+        }
+        Err(quinn::ReadExactError::FinishedEarly(_)) => Err(DoneError::BadSignal(
+            "stream finished before the DONE byte".into(),
+        )),
+        Err(quinn::ReadExactError::ReadError(quinn::ReadError::Reset(code))) => Err(
+            DoneError::BadSignal(format!("stream reset with code {code}")),
+        ),
+        Err(quinn::ReadExactError::ReadError(e)) => {
+            Err(DoneError::BadSignal(format!("read error: {e}")))
+        }
+    }
+}
+
+/// Exchange `DONE` on a bi stream and keep both halves open for a sparse
+/// spanning-tree release before closing the QUIC connection.
+async fn open_done(
+    conn: &quinn::Connection,
+) -> std::result::Result<Option<(quinn::SendStream, quinn::RecvStream)>, DoneError> {
+    let signal = async {
+        let (mut send, _recv) = conn.open_bi().await?;
+        let _ = send.write_all(&[DONE]).await;
+        Ok::<_, ConnectionError>(send)
+    };
+    let answer = async {
+        let (_send, mut recv) = conn.accept_bi().await.map_err(DoneError::Lost)?;
+        read_signal(&mut recv, DONE).await?;
+        Ok(recv)
+    };
+    let (signaled, answered) = tokio::join!(signal, answer);
+    match (answered, signaled.map_err(DoneError::Lost)) {
+        (Ok(recv), Ok(send)) => Ok(Some((send, recv))),
+        (Err(DoneError::Lost(ConnectionError::ApplicationClosed(_))), _)
+        | (_, Err(DoneError::Lost(ConnectionError::ApplicationClosed(_)))) => Ok(None),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    }
+}
+
+/// Coordinate a cluster-wide release over the spanning tree so no connection
+/// closes while a relayed message is still in flight to another rank.
+async fn tree_release(
+    parent: Option<Rank>,
+    children: &[Rank],
+    streams: &mut std::collections::HashMap<Rank, (quinn::SendStream, quinn::RecvStream)>,
+    deadline: Instant,
+) -> Option<(
+    Rank,
+    std::result::Result<std::result::Result<(), DoneError>, tokio::time::error::Elapsed>,
+)> {
+    // Up-phase: wait for RELEASE_UP from every tree child.
+    for &child in children {
+        let Some((_, recv)) = streams.get_mut(&child) else {
+            continue;
+        };
+        match tokio::time::timeout_at(deadline, read_signal(recv, RELEASE_UP)).await {
+            Ok(Ok(())) | Ok(Err(DoneError::Lost(ConnectionError::ApplicationClosed(_)))) => {}
+            other => return Some((child, other)),
+        }
+    }
+    // Non-root: forward RELEASE_UP to parent and wait for RELEASE_DOWN.
+    if let Some(p) = parent
+        && let Some((send, recv)) = streams.get_mut(&p)
+    {
+        let _ = send.write_all(&[RELEASE_UP]).await;
+        match tokio::time::timeout_at(deadline, read_signal(recv, RELEASE_DOWN)).await {
+            Ok(Ok(())) | Ok(Err(DoneError::Lost(ConnectionError::ApplicationClosed(_)))) => {}
+            other => return Some((p, other)),
+        }
+    }
+    // Down-phase: send RELEASE_DOWN to every tree child.
+    for &child in children {
+        if let Some((send, _)) = streams.get_mut(&child) {
+            let _ = send.write_all(&[RELEASE_DOWN]).await;
+        }
+    }
+    None
+}
+
 /// Signal `DONE` to the peer and wait for the peer's `DONE`.
 ///
 /// A peer that closes the connection with an application close code also counts
@@ -209,26 +376,7 @@ async fn exchange_done(conn: &quinn::Connection) -> std::result::Result<(), Done
     };
     let answer = async {
         let (_send, mut recv) = conn.accept_bi().await.map_err(DoneError::Lost)?;
-        let mut byte = [0u8; 1];
-        match recv.read_exact(&mut byte).await {
-            Ok(()) if byte[0] == DONE => Ok(()),
-            Ok(()) => Err(DoneError::BadSignal(format!(
-                "expected byte {DONE:#04x}, got {:#04x}",
-                byte[0]
-            ))),
-            Err(quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(e))) => {
-                Err(DoneError::Lost(e))
-            }
-            Err(quinn::ReadExactError::FinishedEarly(_)) => Err(DoneError::BadSignal(
-                "stream finished before the DONE byte".into(),
-            )),
-            Err(quinn::ReadExactError::ReadError(quinn::ReadError::Reset(code))) => Err(
-                DoneError::BadSignal(format!("stream reset with code {code}")),
-            ),
-            Err(quinn::ReadExactError::ReadError(e)) => {
-                Err(DoneError::BadSignal(format!("read error: {e}")))
-            }
-        }
+        read_signal(&mut recv, DONE).await
     };
     let (signaled, answered) = tokio::join!(signal, answer);
     let result = answered.and(signaled.map(|_| ()).map_err(DoneError::Lost));
