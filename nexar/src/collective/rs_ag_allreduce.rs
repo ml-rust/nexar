@@ -48,10 +48,6 @@ pub(crate) async unsafe fn rs_ag_allreduce(
     let next = (rank + 1) % world;
     let prev = (rank + world - 1) % world;
 
-    // Use distinct tags for RS and AG phases to avoid cross-talk.
-    let rs_tag = tag.map(|t| t.wrapping_mul(2));
-    let ag_tag = tag.map(|t| t.wrapping_mul(2).wrapping_add(1));
-
     // Phase 1: Scatter-reduce (N-1 rounds).
     // Same algorithm as ring_allreduce_impl phase 1, using ChunkLayout
     // for variable-sized chunks.
@@ -67,7 +63,7 @@ pub(crate) async unsafe fn rs_ag_allreduce(
 
         let send_slice = &buf[send_off..send_off + send_len];
 
-        let round_tag = step_tag(rs_tag, step);
+        let round_tag = step_tag(tag, step);
         let (_, received) = tokio::try_join!(
             collective_send(
                 client,
@@ -101,7 +97,7 @@ pub(crate) async unsafe fn rs_ag_allreduce(
 
         let send_slice = &buf[send_off..send_off + send_len];
 
-        let round_tag = step_tag(ag_tag, step);
+        let round_tag = step_tag(tag, world - 1 + step);
         let (_, received) = tokio::try_join!(
             collective_send(
                 client,

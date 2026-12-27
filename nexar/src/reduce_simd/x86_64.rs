@@ -6,6 +6,41 @@ use std::arch::x86_64::*;
 
 use crate::types::ReduceOp;
 
+// ── min and max ──────────────────────────────────────────────────────
+//
+// The `min` and `max` instructions return their second operand when either is
+// NaN. These return the operand that is a number, as `f32::min` does, so an
+// element reduces the same way in a vector and in the scalar tail.
+
+macro_rules! number_min_max {
+    (512: $($name:ident, $vec:ty, $op:ident, $cmp:ident, $blend:ident;)*) => { $(
+        #[inline]
+        #[target_feature(enable = "avx512f")]
+        fn $name(a: $vec, b: $vec) -> $vec {
+            $blend($cmp(b, b, _CMP_UNORD_Q), $op(a, b), a)
+        }
+    )* };
+    (256: $($name:ident, $vec:ty, $op:ident, $cmp:ident, $blend:ident;)*) => { $(
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn $name(a: $vec, b: $vec) -> $vec {
+            $blend($op(a, b), a, $cmp(b, b, _CMP_UNORD_Q))
+        }
+    )* };
+}
+number_min_max!(512:
+    min_ps512, __m512, _mm512_min_ps, _mm512_cmp_ps_mask, _mm512_mask_blend_ps;
+    max_ps512, __m512, _mm512_max_ps, _mm512_cmp_ps_mask, _mm512_mask_blend_ps;
+    min_pd512, __m512d, _mm512_min_pd, _mm512_cmp_pd_mask, _mm512_mask_blend_pd;
+    max_pd512, __m512d, _mm512_max_pd, _mm512_cmp_pd_mask, _mm512_mask_blend_pd;
+);
+number_min_max!(256:
+    min_ps256, __m256, _mm256_min_ps, _mm256_cmp_ps, _mm256_blendv_ps;
+    max_ps256, __m256, _mm256_max_ps, _mm256_cmp_ps, _mm256_blendv_ps;
+    min_pd256, __m256d, _mm256_min_pd, _mm256_cmp_pd, _mm256_blendv_pd;
+    max_pd256, __m256d, _mm256_max_pd, _mm256_cmp_pd, _mm256_blendv_pd;
+);
+
 // ── f32 ──────────────────────────────────────────────────────────────
 
 #[target_feature(enable = "avx512f")]
@@ -23,8 +58,8 @@ pub(crate) unsafe fn reduce_f32_op_avx512(dst: &mut [u8], src: &[u8], count: usi
             let r = match op {
                 ReduceOp::Sum => _mm512_add_ps(a, b),
                 ReduceOp::Prod => _mm512_mul_ps(a, b),
-                ReduceOp::Min => _mm512_min_ps(a, b),
-                ReduceOp::Max => _mm512_max_ps(a, b),
+                ReduceOp::Min => min_ps512(a, b),
+                ReduceOp::Max => max_ps512(a, b),
             };
             _mm512_storeu_ps(dp.add(off), r);
         }
@@ -52,8 +87,8 @@ pub(crate) unsafe fn reduce_f32_op_avx2(dst: &mut [u8], src: &[u8], count: usize
             let r = match op {
                 ReduceOp::Sum => _mm256_add_ps(a, b),
                 ReduceOp::Prod => _mm256_mul_ps(a, b),
-                ReduceOp::Min => _mm256_min_ps(a, b),
-                ReduceOp::Max => _mm256_max_ps(a, b),
+                ReduceOp::Min => min_ps256(a, b),
+                ReduceOp::Max => max_ps256(a, b),
             };
             _mm256_storeu_ps(dp.add(off), r);
         }
@@ -87,8 +122,8 @@ pub(crate) unsafe fn reduce_f64_op_avx512(dst: &mut [u8], src: &[u8], count: usi
             let r = match op {
                 ReduceOp::Sum => _mm512_add_pd(a, b),
                 ReduceOp::Prod => _mm512_mul_pd(a, b),
-                ReduceOp::Min => _mm512_min_pd(a, b),
-                ReduceOp::Max => _mm512_max_pd(a, b),
+                ReduceOp::Min => min_pd512(a, b),
+                ReduceOp::Max => max_pd512(a, b),
             };
             _mm512_storeu_pd(dp.add(off), r);
         }
@@ -116,8 +151,8 @@ pub(crate) unsafe fn reduce_f64_op_avx2(dst: &mut [u8], src: &[u8], count: usize
             let r = match op {
                 ReduceOp::Sum => _mm256_add_pd(a, b),
                 ReduceOp::Prod => _mm256_mul_pd(a, b),
-                ReduceOp::Min => _mm256_min_pd(a, b),
-                ReduceOp::Max => _mm256_max_pd(a, b),
+                ReduceOp::Min => min_pd256(a, b),
+                ReduceOp::Max => max_pd256(a, b),
             };
             _mm256_storeu_pd(dp.add(off), r);
         }
@@ -156,11 +191,21 @@ pub(crate) unsafe fn reduce_bf16_op_avx2(dst: &mut [u8], src: &[u8], count: usiz
             let r_f32 = match op {
                 ReduceOp::Sum => _mm256_add_ps(a_f32, b_f32),
                 ReduceOp::Prod => _mm256_mul_ps(a_f32, b_f32),
-                ReduceOp::Min => _mm256_min_ps(a_f32, b_f32),
-                ReduceOp::Max => _mm256_max_ps(a_f32, b_f32),
+                ReduceOp::Min => min_ps256(a_f32, b_f32),
+                ReduceOp::Max => max_ps256(a_f32, b_f32),
             };
 
-            let r_i32 = _mm256_srli_epi32(_mm256_castps_si256(r_f32), 16);
+            // Round to nearest, ties to even. Cutting the low bits off
+            // would pull every sum toward zero.
+            let bits = _mm256_castps_si256(r_f32);
+            let high = _mm256_srli_epi32(bits, 16);
+            let odd = _mm256_and_si256(high, _mm256_set1_epi32(1));
+            let bias = _mm256_add_epi32(_mm256_set1_epi32(0x7FFF), odd);
+            let rounded = _mm256_srli_epi32(_mm256_add_epi32(bits, bias), 16);
+            // Rounding a NaN can carry it into the sign bit.
+            let is_nan = _mm256_castps_si256(_mm256_cmp_ps(r_f32, r_f32, _CMP_UNORD_Q));
+            let nan = _mm256_or_si256(high, _mm256_set1_epi32(0x0040));
+            let r_i32 = _mm256_blendv_epi8(rounded, nan, is_nan);
             let lo = _mm256_castsi256_si128(r_i32);
             let hi = _mm256_extracti128_si256(r_i32, 1);
             let packed = _mm_packus_epi32(lo, hi);
@@ -175,7 +220,7 @@ pub(crate) unsafe fn reduce_bf16_op_avx2(dst: &mut [u8], src: &[u8], count: usiz
             let a = f32::from_bits((*dp.add(idx) as u32) << 16);
             let b = f32::from_bits((*sp.add(idx) as u32) << 16);
             let r = scalar_op_f32(a, b, op);
-            *dp.add(idx) = (r.to_bits() >> 16) as u16;
+            *dp.add(idx) = crate::reduce_types::Bf16::from_f32(r).0;
         }
     }
 }
@@ -200,8 +245,8 @@ pub(crate) unsafe fn reduce_f16_op_f16c(dst: &mut [u8], src: &[u8], count: usize
             let r_f32 = match op {
                 ReduceOp::Sum => _mm256_add_ps(a_f32, b_f32),
                 ReduceOp::Prod => _mm256_mul_ps(a_f32, b_f32),
-                ReduceOp::Min => _mm256_min_ps(a_f32, b_f32),
-                ReduceOp::Max => _mm256_max_ps(a_f32, b_f32),
+                ReduceOp::Min => min_ps256(a_f32, b_f32),
+                ReduceOp::Max => max_ps256(a_f32, b_f32),
             };
 
             let r_h = _mm256_cvtps_ph(r_f32, 0x00);

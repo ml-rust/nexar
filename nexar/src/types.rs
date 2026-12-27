@@ -107,7 +107,7 @@ pub struct IoVec {
 }
 
 /// Current protocol version.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 #[cfg(test)]
 mod tests {

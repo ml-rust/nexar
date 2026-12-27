@@ -46,7 +46,8 @@ impl NexarClient {
     /// Send raw bytes to a peer with a u64 tag.
     ///
     /// Tagged sends are always via QUIC. Messages of one `(dest, tag)` arrive
-    /// in send order. Each communicator has its own tag space.
+    /// in send order. Each communicator has its own tag space. Tags with the
+    /// top bit set belong to the collectives.
     pub async fn send_bytes_tagged(&self, dest: Rank, tag: u64, data: &[u8]) -> Result<()> {
         self.peer(dest)?
             .send_lane(self.tagged_lane(tag), data)

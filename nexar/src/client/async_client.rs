@@ -304,9 +304,9 @@ impl NexarClient {
         self.failure_rx.clone()
     }
 
-    /// Get the next unique collective tag for non-blocking collectives.
+    /// The tag of the next collective, the same on every rank.
     pub(crate) fn next_collective_tag(&self) -> u64 {
-        self.collective_tag.fetch_add(1, Ordering::Relaxed)
+        crate::collective::helpers::base_tag(self.collective_tag.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Close all peer connections immediately.

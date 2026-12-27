@@ -45,8 +45,9 @@ impl Compressor for TopKCompressor {
     }
 }
 
-trait FloatAbs: Copy + PartialOrd {
+trait FloatAbs: Copy {
     fn abs_val(self) -> Self;
+    fn total_cmp(self, other: Self) -> std::cmp::Ordering;
     fn read_le(bytes: &[u8]) -> Self;
     fn write_le(self, bytes: &mut [u8]);
     fn add(self, other: Self) -> Self;
@@ -54,6 +55,10 @@ trait FloatAbs: Copy + PartialOrd {
 }
 
 impl FloatAbs for f32 {
+    #[inline]
+    fn total_cmp(self, other: Self) -> std::cmp::Ordering {
+        f32::total_cmp(&self, &other)
+    }
     #[inline]
     fn abs_val(self) -> Self {
         self.abs()
@@ -77,6 +82,10 @@ impl FloatAbs for f32 {
 }
 
 impl FloatAbs for f64 {
+    #[inline]
+    fn total_cmp(self, other: Self) -> std::cmp::Ordering {
+        f64::total_cmp(&self, &other)
+    }
     #[inline]
     fn abs_val(self) -> Self {
         self.abs()
@@ -119,51 +128,31 @@ fn compress_topk<T: FloatAbs>(
         T::add(r, v).write_le(&mut residual[off..off + elem_size]);
     }
 
-    // Find top-K by magnitude using partial sort.
-    let mut indices_by_mag: Vec<u32> = (0..count as u32).collect();
-    indices_by_mag.sort_unstable_by(|&a, &b| {
-        let off_a = a as usize * elem_size;
-        let off_b = b as usize * elem_size;
-        let va = T::read_le(&residual[off_a..off_a + elem_size]).abs_val();
-        let vb = T::read_le(&residual[off_b..off_b + elem_size]).abs_val();
-        vb.partial_cmp(&va).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    indices_by_mag.truncate(k);
-
-    // Extract values from residual at selected indices.
-    let mut values = vec![0u8; k * elem_size];
-    for (i, &idx) in indices_by_mag.iter().enumerate() {
-        let src_off = idx as usize * elem_size;
-        let dst_off = i * elem_size;
-        values[dst_off..dst_off + elem_size]
-            .copy_from_slice(&residual[src_off..src_off + elem_size]);
-    }
-
-    // Zero selected positions in residual.
-    for &idx in &indices_by_mag {
+    // The k largest magnitudes first. A NaN counts as the largest, so a
+    // gradient that went bad reaches every rank.
+    let at = |idx: u32| {
         let off = idx as usize * elem_size;
-        T::zero().write_le(&mut residual[off..off + elem_size]);
+        off..off + elem_size
+    };
+    let mut indices: Vec<u32> = (0..count as u32).collect();
+    if k < count {
+        indices.select_nth_unstable_by(k, |&a, &b| {
+            let magnitude = |idx| T::read_le(&residual[at(idx)]).abs_val();
+            magnitude(b).total_cmp(magnitude(a))
+        });
+        indices.truncate(k);
+    }
+    // Index order on the wire.
+    indices.sort_unstable();
+
+    // Move the selected values out of the residual.
+    let mut values = Vec::with_capacity(k * elem_size);
+    for &idx in &indices {
+        values.extend_from_slice(&residual[at(idx)]);
+        T::zero().write_le(&mut residual[at(idx)]);
     }
 
-    // Sort indices for deterministic wire order.
-    // We need to keep values aligned with indices, so sort pairs.
-    let mut pairs: Vec<(u32, Vec<u8>)> = indices_by_mag
-        .iter()
-        .enumerate()
-        .map(|(i, &idx)| {
-            let off = i * elem_size;
-            (idx, values[off..off + elem_size].to_vec())
-        })
-        .collect();
-    pairs.sort_unstable_by_key(|&(idx, _)| idx);
-
-    let sorted_indices: Vec<u32> = pairs.iter().map(|p| p.0).collect();
-    let mut sorted_values = vec![0u8; k * elem_size];
-    for (i, (_, v)) in pairs.iter().enumerate() {
-        sorted_values[i * elem_size..(i + 1) * elem_size].copy_from_slice(v);
-    }
-
-    CompressedTensor::encode(&sorted_indices, &sorted_values, count, dtype)
+    CompressedTensor::encode(&indices, &values, count, dtype)
 }
 
 /// Decompress sparse format into a dense zero-filled output.

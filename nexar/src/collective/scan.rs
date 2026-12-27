@@ -1,5 +1,7 @@
 use crate::client::NexarClient;
-use crate::collective::helpers::{CollectiveTag, ceil_log2, collective_recv, collective_send};
+use crate::collective::helpers::{
+    CollectiveTag, ceil_log2, collective_recv, collective_send, step_tag,
+};
 use crate::error::{NexarError, Result};
 use crate::reduce::{identity_slice, reduce_slice};
 use crate::types::{DataType, ReduceOp};
@@ -35,6 +37,7 @@ pub(crate) async unsafe fn inclusive_scan(
 
     for round in 0..num_rounds {
         let distance = 1 << round;
+        let tag = step_tag(tag, round);
 
         let should_send = rank + distance < world;
         let should_recv = rank >= distance;
@@ -108,7 +111,8 @@ pub(crate) async unsafe fn exclusive_scan(
     // Run inclusive scan in-place.
     unsafe { inclusive_scan(client, ptr, count, dtype, op, tag).await? };
 
-    // Shift results left by one rank.
+    // Shift results left by one rank, under a tag no scan round used.
+    let tag = step_tag(tag, ceil_log2(world as u32) as usize);
     let inclusive_data = unsafe { client.adapter().stage_for_send(ptr, total_bytes)? };
 
     let should_send = rank + 1 < world;

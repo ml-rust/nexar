@@ -41,8 +41,9 @@ pub(crate) async unsafe fn ring_reduce_scatter(
     let prev = (rank + world - 1) % world;
 
     for step in 0..(world - 1) {
-        let send_idx = (rank + world - step) % world;
-        let recv_idx = (rank + world - step - 1) % world;
+        // The last chunk received is this rank's own.
+        let send_idx = (rank + world - step - 1) % world;
+        let recv_idx = (rank + 2 * world - step - 2) % world;
 
         let send_off = send_idx * chunk_bytes;
         let recv_off = recv_idx * chunk_bytes;
@@ -70,8 +71,7 @@ pub(crate) async unsafe fn ring_reduce_scatter(
         )?;
     }
 
-    let result_idx = (rank + 1) % world;
-    let result_off = result_idx * chunk_bytes;
+    let result_off = rank * chunk_bytes;
     let result = &buf[result_off..result_off + chunk_bytes];
 
     unsafe { client.adapter().receive_to_device(result, recv_ptr)? };

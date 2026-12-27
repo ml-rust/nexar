@@ -4,7 +4,8 @@
 //! combined with error feedback. Good for very large tensors where TopK's
 //! O(n log n) sort is too expensive.
 
-use crate::types::DataType;
+use crate::reduce::reduce_slice;
+use crate::types::{DataType, ReduceOp};
 
 use super::traits::{CompressedTensor, Compressor};
 
@@ -38,7 +39,15 @@ impl Compressor for RandomKCompressor {
             .min(count);
 
         // Add input to residual (error feedback).
-        add_bytes(residual, input, count, elem_size);
+        let bytes = count * elem_size;
+        reduce_slice(
+            &mut residual[..bytes],
+            &input[..bytes],
+            count,
+            dtype,
+            ReduceOp::Sum,
+        )
+        .expect("a sum reduces every element type");
 
         // Deterministic pseudo-random selection using a simple LCG seeded from residual content.
         // This avoids pulling in a rand dependency. The seed changes each call because the
@@ -81,63 +90,6 @@ impl Compressor for RandomKCompressor {
     }
 }
 
-/// Element-wise add input bytes to residual, treating as native-endian values.
-fn add_bytes(residual: &mut [u8], input: &[u8], count: usize, elem_size: usize) {
-    // For simplicity, add as f32/f64 when possible, else byte-wise XOR (lossy but functional).
-    match elem_size {
-        4 => {
-            for i in 0..count {
-                let off = i * 4;
-                let r = f32::from_le_bytes([
-                    residual[off],
-                    residual[off + 1],
-                    residual[off + 2],
-                    residual[off + 3],
-                ]);
-                let v = f32::from_le_bytes([
-                    input[off],
-                    input[off + 1],
-                    input[off + 2],
-                    input[off + 3],
-                ]);
-                residual[off..off + 4].copy_from_slice(&(r + v).to_le_bytes());
-            }
-        }
-        8 => {
-            for i in 0..count {
-                let off = i * 8;
-                let r = f64::from_le_bytes([
-                    residual[off],
-                    residual[off + 1],
-                    residual[off + 2],
-                    residual[off + 3],
-                    residual[off + 4],
-                    residual[off + 5],
-                    residual[off + 6],
-                    residual[off + 7],
-                ]);
-                let v = f64::from_le_bytes([
-                    input[off],
-                    input[off + 1],
-                    input[off + 2],
-                    input[off + 3],
-                    input[off + 4],
-                    input[off + 5],
-                    input[off + 6],
-                    input[off + 7],
-                ]);
-                residual[off..off + 8].copy_from_slice(&(r + v).to_le_bytes());
-            }
-        }
-        _ => {
-            // Fallback: treat as integer bytes and add with wrapping.
-            for i in 0..residual.len().min(input.len()) {
-                residual[i] = residual[i].wrapping_add(input[i]);
-            }
-        }
-    }
-}
-
 /// Simple hash of residual content for seeding the sampler.
 fn residual_hash(residual: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -157,7 +109,8 @@ fn sample_indices(n: usize, k: usize, seed: u64) -> Vec<u32> {
         state = state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let j = i + (state as usize % (n - i));
+        // The high half: the low bits of an LCG repeat after a few steps.
+        let j = i + (((state >> 32) * (n - i) as u64) >> 32) as usize;
         pool.swap(i, j);
     }
     let mut selected = pool[..k].to_vec();

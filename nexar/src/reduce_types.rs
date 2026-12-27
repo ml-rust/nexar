@@ -11,17 +11,15 @@ use crate::types::ReduceOp;
 pub(crate) struct Bf16(pub u16);
 
 impl Bf16 {
+    /// `v` rounded to the nearest value, ties to even.
     #[inline]
     pub fn from_f32(v: f32) -> Self {
-        let bits = v.to_bits();
-        // Round-to-nearest-even: add rounding bias then truncate.
-        let rounded = bits.wrapping_add(0x7FFF + ((bits >> 16) & 1));
-        Bf16((rounded >> 16) as u16)
+        Bf16(half::bf16::from_f32(v).to_bits())
     }
 
     #[inline]
     pub fn to_f32(self) -> f32 {
-        f32::from_bits((self.0 as u32) << 16)
+        half::bf16::from_bits(self.0).to_f32()
     }
 }
 
@@ -30,77 +28,15 @@ impl Bf16 {
 pub(crate) struct F16(pub u16);
 
 impl F16 {
+    /// `v` rounded to the nearest value, ties to even.
     #[inline]
     pub fn from_f32(v: f32) -> Self {
-        let bits = v.to_bits();
-        let sign = (bits >> 16) & 0x8000;
-        let exponent = ((bits >> 23) & 0xFF) as i32;
-        let mantissa = bits & 0x007F_FFFF;
-
-        if exponent == 0xFF {
-            // Inf / NaN
-            let h_mantissa = if mantissa != 0 { 0x0200 } else { 0 };
-            return F16((sign | 0x7C00 | h_mantissa) as u16);
-        }
-
-        let unbiased = exponent - 127;
-
-        if unbiased > 15 {
-            // Overflow → Inf
-            return F16((sign | 0x7C00) as u16);
-        }
-
-        if unbiased < -24 {
-            // Too small → zero
-            return F16(sign as u16);
-        }
-
-        if unbiased < -14 {
-            // Subnormal in f16
-            let shift = -1 - unbiased;
-            let m = (mantissa | 0x0080_0000) >> (shift + 13);
-            return F16((sign | m) as u16);
-        }
-
-        // Normal
-        let h_exp = ((unbiased + 15) as u32) << 10;
-        let h_man = mantissa >> 13;
-        // Rounding
-        let round_bit = (mantissa >> 12) & 1;
-        F16((sign | h_exp | (h_man + round_bit)) as u16)
+        F16(half::f16::from_f32(v).to_bits())
     }
 
     #[inline]
     pub fn to_f32(self) -> f32 {
-        let h = self.0 as u32;
-        let sign = (h & 0x8000) << 16;
-        let exponent = (h >> 10) & 0x1F;
-        let mantissa = h & 0x03FF;
-
-        if exponent == 0 {
-            if mantissa == 0 {
-                return f32::from_bits(sign); // ±0
-            }
-            // Subnormal: normalize
-            let mut m = mantissa;
-            let mut e: i32 = -14 + 127;
-            while m & 0x0400 == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            return f32::from_bits(sign | ((e as u32) << 23) | (m << 13));
-        }
-
-        if exponent == 31 {
-            // Inf / NaN
-            let f_man = if mantissa != 0 { 0x0040_0000 } else { 0 };
-            return f32::from_bits(sign | 0x7F80_0000 | f_man);
-        }
-
-        // Normal: rebias exponent 15→127
-        let f_exp = (exponent + 127 - 15) << 23;
-        f32::from_bits(sign | f_exp | (mantissa << 13))
+        half::f16::from_bits(self.0).to_f32()
     }
 }
 
@@ -247,8 +183,8 @@ macro_rules! impl_identity {
                     match op {
                         ReduceOp::Sum => 0.0,
                         ReduceOp::Prod => 1.0,
-                        ReduceOp::Min => <$ty>::MAX,
-                        ReduceOp::Max => <$ty>::MIN,
+                        ReduceOp::Min => <$ty>::INFINITY,
+                        ReduceOp::Max => <$ty>::NEG_INFINITY,
                     }
                 }
             }

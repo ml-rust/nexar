@@ -7,7 +7,7 @@ mod bucketed_allreduce;
 mod compressed_allreduce;
 mod gather;
 mod handle;
-mod helpers;
+pub(crate) mod helpers;
 mod pipelined_allreduce;
 mod reduce;
 mod reduce_scatter;

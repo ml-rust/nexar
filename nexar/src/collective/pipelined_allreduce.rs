@@ -5,7 +5,9 @@
 //! overlaps with network I/O across pipeline stages.
 
 use crate::client::NexarClient;
-use crate::collective::helpers::{ChunkLayout, CollectiveTag, collective_recv, collective_send};
+use crate::collective::helpers::{
+    ChunkLayout, CollectiveTag, collective_recv, collective_send, segment_tag,
+};
 use crate::error::{NexarError, Result};
 use crate::reduce::reduce_slice;
 use crate::types::{DataType, ReduceOp};
@@ -16,42 +18,33 @@ use crate::types::{DataType, ReduceOp};
 
 // Segment size is read from client.config().pipeline_segment_bytes at runtime.
 
-/// Pack pipeline metadata into a single tag for tagged transport.
+/// The `(offset, length)`, in elements, of segment `seg` of a chunk.
 ///
-/// Layout: `[63:48] outer_tag | [47:32] ring_step | [31:16] segment | [15:0] phase`
-///
-/// - `outer_tag`: base tag from the collective operation
-/// - `phase`: 0 = scatter-reduce, 1 = allgather
-/// - `step`: current ring step (0 to world-2)
-/// - `segment`: pipeline segment index within this step
-fn pack_tag(outer_tag: u64, phase: u16, step: u16, segment: u16) -> u64 {
-    (outer_tag & 0xFFFF) << 48 | (step as u64) << 32 | (segment as u64) << 16 | (phase as u64)
-}
-
-/// Compute `(offset, length)` in elements for a segment within a chunk.
+/// The `num_segs` segments of a chunk cover it exactly, and their lengths
+/// differ by at most one.
 fn segment_range(
     chunk_off: usize,
     chunk_len: usize,
     seg: usize,
     num_segs: usize,
-    elem_size: usize,
 ) -> (usize, usize) {
     debug_assert!(num_segs > 0, "num_segs must be > 0");
     debug_assert!(seg < num_segs, "segment index {seg} >= num_segs {num_segs}");
 
-    let chunk_bytes = chunk_len * elem_size;
-    let base_seg = chunk_bytes / num_segs;
-    let rem = chunk_bytes % num_segs;
+    let base = chunk_len / num_segs;
+    let extra = chunk_len % num_segs;
+    let off = chunk_off + base * seg + seg.min(extra);
+    (off, base + usize::from(seg < extra))
+}
 
-    let seg_byte_off = base_seg * seg + seg.min(rem);
-    let seg_byte_len = base_seg + if seg < rem { 1 } else { 0 };
-
-    // Align to element boundaries.
-    let byte_off = chunk_off * elem_size + seg_byte_off;
-    let aligned_off = byte_off / elem_size;
-    let aligned_len = seg_byte_len / elem_size;
-
-    (aligned_off, aligned_len)
+/// The segments every chunk of `layout` is cut into.
+///
+/// It comes from the longest chunk, so all ranks agree on it in every round,
+/// whichever chunks they hold. A tag has 16 bits for the segment index.
+fn segment_count(layout: &ChunkLayout, elem_size: usize, segment_bytes: usize) -> usize {
+    (layout.chunk_count(0) * elem_size)
+        .div_ceil(segment_bytes.max(1))
+        .clamp(1, usize::from(u16::MAX))
 }
 
 /// Pipelined ring allreduce.
@@ -81,11 +74,10 @@ pub(crate) async unsafe fn pipelined_ring_allreduce(
     let mut buf = data;
 
     let layout = ChunkLayout::new(count, world);
+    let num_segs = segment_count(&layout, elem_size, pipeline_segment_bytes);
 
     let next = (rank + 1) % world;
     let prev = (rank + world - 1) % world;
-
-    let outer_tag = tag.unwrap_or(0);
 
     // Phase 1: Pipelined scatter-reduce (N-1 rounds).
     for step in 0..(world - 1) {
@@ -99,14 +91,11 @@ pub(crate) async unsafe fn pipelined_ring_allreduce(
         let recv_count = layout.chunk_count(recv_idx);
         let recv_bytes = recv_count * elem_size;
 
-        let num_segs = recv_bytes.max(send_bytes).div_ceil(pipeline_segment_bytes);
-        let num_segs = num_segs.max(1);
-
         if num_segs <= 1 {
             // No benefit from pipelining for this chunk.
             let send_byte_off = send_off * elem_size;
             let send_data = buf[send_byte_off..send_byte_off + send_bytes].to_vec();
-            let step_tag = Some(pack_tag(outer_tag, 0, step as u16, 0));
+            let step_tag = segment_tag(tag, step, 0);
 
             let (_, received) = tokio::try_join!(
                 collective_send(client, next as u32, &send_data, "allreduce", step_tag),
@@ -128,11 +117,11 @@ pub(crate) async unsafe fn pipelined_ring_allreduce(
         // --- Pipelined path ---
 
         // Prime: send+recv segment 0.
-        let (s0_off, s0_len) = segment_range(send_off, send_count, 0, num_segs, elem_size);
+        let (s0_off, s0_len) = segment_range(send_off, send_count, 0, num_segs);
         let s0_byte_off = s0_off * elem_size;
         let s0_byte_len = s0_len * elem_size;
         let send_data_0 = buf[s0_byte_off..s0_byte_off + s0_byte_len].to_vec();
-        let tag_0 = Some(pack_tag(outer_tag, 0, step as u16, 0));
+        let tag_0 = segment_tag(tag, step, 0);
 
         let (_, mut prev_received) = tokio::try_join!(
             collective_send(client, next as u32, &send_data_0, "allreduce", tag_0),
@@ -142,8 +131,7 @@ pub(crate) async unsafe fn pipelined_ring_allreduce(
         // Pipeline loop: reduce seg[k-1] while sending/receiving seg[k].
         for seg in 1..num_segs {
             // Reduce previous segment.
-            let (pr_off, pr_len) =
-                segment_range(recv_off, recv_count, seg - 1, num_segs, elem_size);
+            let (pr_off, pr_len) = segment_range(recv_off, recv_count, seg - 1, num_segs);
             let pr_byte_off = pr_off * elem_size;
             let pr_byte_len = pr_len * elem_size;
 
@@ -162,11 +150,11 @@ pub(crate) async unsafe fn pipelined_ring_allreduce(
             )?;
 
             // Send+recv current segment.
-            let (sk_off, sk_len) = segment_range(send_off, send_count, seg, num_segs, elem_size);
+            let (sk_off, sk_len) = segment_range(send_off, send_count, seg, num_segs);
             let sk_byte_off = sk_off * elem_size;
             let sk_byte_len = sk_len * elem_size;
             let send_data_k = buf[sk_byte_off..sk_byte_off + sk_byte_len].to_vec();
-            let tag_k = Some(pack_tag(outer_tag, 0, step as u16, seg as u16));
+            let tag_k = segment_tag(tag, step, seg);
 
             let (_, r) = tokio::try_join!(
                 collective_send(client, next as u32, &send_data_k, "allreduce", tag_k,),
@@ -176,8 +164,7 @@ pub(crate) async unsafe fn pipelined_ring_allreduce(
         }
 
         // Drain: reduce final segment.
-        let (fr_off, fr_len) =
-            segment_range(recv_off, recv_count, num_segs - 1, num_segs, elem_size);
+        let (fr_off, fr_len) = segment_range(recv_off, recv_count, num_segs - 1, num_segs);
         let fr_byte_off = fr_off * elem_size;
         let fr_byte_len = fr_len * elem_size;
 
@@ -208,13 +195,10 @@ pub(crate) async unsafe fn pipelined_ring_allreduce(
         let recv_count_r = layout.chunk_count(recv_idx);
         let recv_bytes = recv_count_r * elem_size;
 
-        let num_segs = recv_bytes.max(send_bytes).div_ceil(pipeline_segment_bytes);
-        let num_segs = num_segs.max(1);
-
         if num_segs <= 1 {
             let send_byte_off = send_off * elem_size;
             let send_data = buf[send_byte_off..send_byte_off + send_bytes].to_vec();
-            let step_tag = Some(pack_tag(outer_tag, 1, step as u16, 0));
+            let step_tag = segment_tag(tag, world - 1 + step, 0);
 
             let (_, received) = tokio::try_join!(
                 collective_send(client, next as u32, &send_data, "allreduce", step_tag),
@@ -234,18 +218,18 @@ pub(crate) async unsafe fn pipelined_ring_allreduce(
 
         // Pipelined allgather: send/recv segment by segment, copy on arrival.
         for seg in 0..num_segs {
-            let (sk_off, sk_len) = segment_range(send_off, send_count_s, seg, num_segs, elem_size);
+            let (sk_off, sk_len) = segment_range(send_off, send_count_s, seg, num_segs);
             let sk_byte_off = sk_off * elem_size;
             let sk_byte_len = sk_len * elem_size;
             let send_data = buf[sk_byte_off..sk_byte_off + sk_byte_len].to_vec();
-            let tag_k = Some(pack_tag(outer_tag, 1, step as u16, seg as u16));
+            let tag_k = segment_tag(tag, world - 1 + step, seg);
 
             let (_, received) = tokio::try_join!(
                 collective_send(client, next as u32, &send_data, "allreduce", tag_k),
                 collective_recv(client, prev as u32, "allreduce", tag_k),
             )?;
 
-            let (rk_off, rk_len) = segment_range(recv_off, recv_count_r, seg, num_segs, elem_size);
+            let (rk_off, rk_len) = segment_range(recv_off, recv_count_r, seg, num_segs);
             let rk_byte_off = rk_off * elem_size;
             let rk_byte_len = rk_len * elem_size;
 
@@ -269,29 +253,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_pack_tag_roundtrip() {
-        let tag = pack_tag(0xABCD, 3, 7, 15);
-        assert_eq!((tag >> 48) & 0xFFFF, 0xABCD);
-        assert_eq!((tag >> 32) & 0xFFFF, 7);
-        assert_eq!((tag >> 16) & 0xFFFF, 15);
-        assert_eq!(tag & 0xFFFF, 3);
-    }
-
-    #[test]
-    fn test_segment_range_even_split() {
-        // 1024 elements of 4 bytes = 4096 bytes, 2 segments
-        let (off0, len0) = segment_range(0, 1024, 0, 2, 4);
-        let (off1, len1) = segment_range(0, 1024, 1, 2, 4);
-        assert_eq!(off0, 0);
-        assert_eq!(len0, 512);
-        assert_eq!(off1, 512);
-        assert_eq!(len1, 512);
-    }
-
-    #[test]
-    fn test_segment_range_single() {
-        let (off, len) = segment_range(100, 50, 0, 1, 4);
-        assert_eq!(off, 100);
-        assert_eq!(len, 50);
+    fn segments_cover_a_chunk_exactly() {
+        for chunk_len in [0, 1, 7, 25, 1000] {
+            for num_segs in [1, 2, 3, 7, 40] {
+                let mut next = 100;
+                for seg in 0..num_segs {
+                    let (off, len) = segment_range(100, chunk_len, seg, num_segs);
+                    assert_eq!(off, next, "{chunk_len} in {num_segs}, segment {seg}");
+                    next += len;
+                }
+                assert_eq!(next, 100 + chunk_len, "{chunk_len} in {num_segs}");
+            }
+        }
     }
 }

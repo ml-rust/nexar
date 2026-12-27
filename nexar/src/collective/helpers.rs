@@ -68,13 +68,27 @@ pub(crate) fn collective_timeout(client: &NexarClient) -> Duration {
 /// internally by barrier).
 pub(crate) type CollectiveTag = Option<u64>;
 
-/// Offset a collective tag by a step number to produce a unique per-round tag.
+/// The first tag of the `sequence`th collective of a communicator.
 ///
-/// Essential for sparse topologies where relay messages use separate QUIC
-/// streams and can arrive out of order. Each round of a multi-step collective
-/// must use a distinct tag to prevent message confusion.
+/// Layout: `[63] 1 | [62:32] sequence | [31:16] step | [15:0] segment`. The
+/// top bit keeps collectives apart from the tags callers pass to
+/// `send_bytes_tagged`.
+pub(crate) fn base_tag(sequence: u64) -> u64 {
+    (1 << 63) | ((sequence & 0x7FFF_FFFF) << 32)
+}
+
+/// The tag of one round of a collective.
+///
+/// Each round of a multi-step collective must use its own tag: over a sparse
+/// topology, relayed messages use separate QUIC streams and can arrive out of
+/// order.
 pub(crate) fn step_tag(base: CollectiveTag, step: usize) -> CollectiveTag {
-    base.map(|t| t.wrapping_mul(1000).wrapping_add(step as u64))
+    segment_tag(base, step, 0)
+}
+
+/// The tag of one pipeline segment of one round of a collective.
+pub(crate) fn segment_tag(base: CollectiveTag, step: usize, segment: usize) -> CollectiveTag {
+    base.map(|t| t | (step as u64 & 0xFFFF) << 16 | (segment as u64 & 0xFFFF))
 }
 
 /// Send bytes to a peer with tag-based routing and timeout.
@@ -196,5 +210,24 @@ pub(crate) async fn collective_recv(
             rank: src,
             reason: format!("recv timed out after {}s", timeout.as_secs()),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_round_of_every_collective_has_its_own_tag() {
+        let mut seen = std::collections::HashSet::new();
+        for sequence in 1..40 {
+            for step in 0..40 {
+                for segment in 0..40 {
+                    let tag = segment_tag(Some(base_tag(sequence)), step, segment).unwrap();
+                    assert!(seen.insert(tag), "{sequence} {step} {segment}");
+                    assert!(tag >> 63 == 1);
+                }
+            }
+        }
     }
 }

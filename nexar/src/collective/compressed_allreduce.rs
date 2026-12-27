@@ -6,19 +6,58 @@
 //! accumulation-of-sums problem that a naive ring approach would have
 //! with compression.
 //!
+//! # Identical results
+//!
+//! Floating-point sums depend on their order, so every rank reduces the
+//! contributions in rank order. All ranks end with the same bits, and model
+//! replicas stay in step.
+//!
 //! # Memory complexity
 //!
-//! Each chunk is decompressed and reduced into a running accumulator
-//! as it arrives, so only one compressed chunk plus one dense buffer
-//! are live at any time — `O(compressed_chunk_size + tensor_size)`
-//! memory per rank regardless of world size.
+//! A rank holds every compressed contribution, one dense accumulator and one
+//! dense buffer: `O(world * compressed_size + tensor_size)`.
 
 use crate::client::NexarClient;
 use crate::collective::helpers::{CollectiveTag, collective_recv, collective_send, step_tag};
 use crate::compression::{CompressedTensor, Compressor};
-use crate::error::Result;
+use crate::error::{NexarError, Result};
 use crate::reduce::reduce_slice;
-use crate::types::{DataType, ReduceOp};
+use crate::types::{DataType, Rank, ReduceOp};
+
+/// Check that `chunk` is a well-formed contribution of `count` elements, and
+/// that `op` can reduce what it leaves out.
+fn check_chunk(chunk: &CompressedTensor, op: ReduceOp, rank: Rank) -> Result<()> {
+    let failed = |reason: String| NexarError::CollectiveFailed {
+        operation: "allreduce_compressed",
+        rank,
+        reason,
+    };
+    let count = chunk.original_count;
+    let k = chunk.k();
+    let bytes = 4 + k * (4 + chunk.dtype.size_in_bytes());
+    if chunk.data.len() != bytes {
+        return Err(failed(format!(
+            "a contribution of {k} elements takes {bytes} bytes, got {}",
+            chunk.data.len()
+        )));
+    }
+    if let Some(index) = chunk
+        .decode_indices()
+        .iter()
+        .find(|&&i| i as usize >= count)
+    {
+        return Err(failed(format!(
+            "a contribution names element {index} of a tensor of {count}"
+        )));
+    }
+    if op != ReduceOp::Sum && k < count {
+        return Err(failed(format!(
+            "{op:?} needs every element and the compressor kept {k} of {count}. \
+             Only Sum can leave elements out"
+        )));
+    }
+    Ok(())
+}
 
 /// Compressed allreduce via allgather-then-reduce.
 ///
@@ -52,7 +91,7 @@ pub async unsafe fn ring_allreduce_compressed(
     if max_bytes > 0 {
         let estimated = world.saturating_mul(total_bytes).saturating_mul(2);
         if estimated > max_bytes {
-            return Err(crate::error::NexarError::CollectiveFailed {
+            return Err(NexarError::CollectiveFailed {
                 operation: "allreduce_compressed",
                 rank: client.rank(),
                 reason: format!(
@@ -68,47 +107,90 @@ pub async unsafe fn ring_allreduce_compressed(
     let data = unsafe { client.adapter().stage_for_send(ptr, total_bytes)? };
 
     // Compress local data with error feedback.
-    let compressed = compressor.compress(&data, count, dtype, residual);
-    let my_compressed = compressed.data;
+    let my_rank = client.rank() as usize;
+    let mut chunks: Vec<Option<CompressedTensor>> = (0..world).map(|_| None).collect();
+    let mine = compressor.compress(&data, count, dtype, residual);
+    check_chunk(&mine, op, client.rank())?;
+    chunks[my_rank] = Some(mine);
 
-    // Decompress our own contribution into the running accumulator.
-    let ct_local = CompressedTensor {
-        data: my_compressed.clone(),
-        original_count: count,
-        dtype,
-    };
-    let mut result = vec![0u8; total_bytes];
-    compressor.decompress(&ct_local, &mut result);
-
-    // Forward compressed data around the ring: N-1 steps.
-    // Each received chunk is decompressed and reduced immediately,
-    // so only one compressed chunk is live at a time.
-    let my_rank = client.rank();
-    let next = (my_rank + 1) % client.world_size();
-    let prev = (my_rank + client.world_size() - 1) % client.world_size();
-
-    let mut to_forward = my_compressed;
-    let mut dense_tmp = vec![0u8; total_bytes];
-    for _step in 0..(world - 1) {
-        let round_tag = step_tag(tag, _step);
+    // Forward the contributions around the ring: N-1 steps. Each step sends
+    // the one the last step brought in.
+    let next = ((my_rank + 1) % world) as Rank;
+    let prev = ((my_rank + world - 1) % world) as Rank;
+    for step in 0..(world - 1) {
+        let round_tag = step_tag(tag, step);
+        let outgoing = chunks[(my_rank + world - step) % world]
+            .as_ref()
+            .map_or(&[][..], |chunk| &chunk.data);
         let (_, received) = tokio::try_join!(
-            collective_send(client, next, &to_forward, "allreduce_compressed", round_tag),
+            collective_send(client, next, outgoing, "allreduce_compressed", round_tag),
             collective_recv(client, prev, "allreduce_compressed", round_tag),
         )?;
-        to_forward = received.to_vec();
-
-        // Decompress and reduce into accumulator immediately.
-        let ct = CompressedTensor {
-            data: to_forward.clone(),
+        let origin = (my_rank + world - step - 1) % world;
+        let chunk = CompressedTensor {
+            data: received.to_vec(),
             original_count: count,
             dtype,
         };
-        compressor.decompress(&ct, &mut dense_tmp);
-        reduce_slice(&mut result, &dense_tmp, count, dtype, op)?;
+        check_chunk(&chunk, op, origin as Rank)?;
+        chunks[origin] = Some(chunk);
+    }
+
+    // Reduce in rank order, so every rank rounds the same way.
+    let mut result = vec![0u8; total_bytes];
+    let mut dense = vec![0u8; total_bytes];
+    for (origin, chunk) in chunks.iter().flatten().enumerate() {
+        if origin == 0 {
+            compressor.decompress(chunk, &mut result);
+            continue;
+        }
+        // Decompression writes only the elements the contribution holds.
+        dense.fill(0);
+        compressor.decompress(chunk, &mut dense);
+        reduce_slice(&mut result, &dense, count, dtype, op)?;
     }
 
     // Write the final reduced result back to device.
     unsafe { client.adapter().receive_to_device(&result, ptr)? };
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(data: Vec<u8>) -> CompressedTensor {
+        CompressedTensor {
+            data,
+            original_count: 4,
+            dtype: DataType::F32,
+        }
+    }
+
+    #[test]
+    fn a_malformed_contribution_is_refused() {
+        let good = CompressedTensor::encode(&[0, 3], &[0; 8], 4, DataType::F32).data;
+        assert!(check_chunk(&chunk(good.clone()), ReduceOp::Sum, 1).is_ok());
+        for cut in 0..good.len() {
+            let short = chunk(good[..cut].to_vec());
+            assert!(check_chunk(&short, ReduceOp::Sum, 1).is_err(), "{cut}");
+        }
+        let mut huge = good.clone();
+        huge[..4].fill(0xFF);
+        assert!(check_chunk(&chunk(huge), ReduceOp::Sum, 1).is_err());
+        let mut outside = good;
+        outside[8] = 4;
+        assert!(check_chunk(&chunk(outside), ReduceOp::Sum, 1).is_err());
+    }
+
+    #[test]
+    fn only_a_sum_can_leave_elements_out() {
+        let some = CompressedTensor::encode(&[0, 3], &[0; 8], 4, DataType::F32);
+        let all = CompressedTensor::encode(&[0, 1, 2, 3], &[0; 16], 4, DataType::F32);
+        for op in [ReduceOp::Prod, ReduceOp::Min, ReduceOp::Max] {
+            assert!(check_chunk(&some, op, 0).is_err(), "{op:?}");
+            assert!(check_chunk(&all, op, 0).is_ok(), "{op:?}");
+        }
+    }
 }

@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+### Breaking
+
+- `PROTOCOL_VERSION` is 3, because the messages of the collectives changed. Update every node of a cluster together.
+
+### Changed
+
+- A compressed allreduce whose compressor leaves elements out accepts only `ReduceOp::Sum`, and returns an error for the others.
+- `exclusive_scan` gives rank 0 an infinity as the identity of a float `Min` or `Max`.
+- Tags with the top bit set are reserved for collectives. Use smaller ones with `send_bytes_tagged`.
+
+### Fixed
+
+- `reduce_scatter` gives rank `i` the `i`-th chunk, as documented. It gave the chunk of the next rank, so remove any shift you added to correct for it.
+- An allreduce of 8 MiB or more reduces every element. With 64-bit types and some sizes it left out elements at segment boundaries.
+- Compressed allreduce adds each contribution once. With three or more ranks it added some twice.
+- Compressed allreduce gives the same bits on every rank.
+- Compressed allreduce returns an error for a malformed contribution from a peer. It panicked.
+- `RandomKCompressor` accumulates the residual in the tensor's own type. It added integer and 16-bit float tensors as `f32` or as bytes.
+- `BF16` reductions round to nearest on x86-64. They rounded toward zero.
+- `F16` reductions keep values below 2^-14 and round ties to even. The last few elements of a buffer lost them.
+- A `BF16` NaN stays a NaN when it is reduced. Some became zero.
+- `Min` and `Max` skip a NaN at every position of a float buffer. The result depended on the position.
+- `TopKCompressor` sends a NaN first. Before, it could leave the selection in any order.
+- Non-blocking collectives that run at the same time no longer share tags.
+- `scan` and `exclusive_scan` give the right result over a sparse topology when relayed messages arrive out of order.
+
 ## [0.2.1] - 2026-11-06
 
 ### Changed

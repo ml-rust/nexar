@@ -98,7 +98,8 @@ fn reduce_slice_typed<T: Reducible + LeBytes>(
 /// Returns a byte buffer of `count * dtype.size_in_bytes()` filled with the
 /// identity element for the given op+dtype combination.
 ///
-/// Identity values: Sum→0, Prod→1, Min→type::MAX, Max→type::MIN.
+/// Identity values: Sum→0, Prod→1, Min→the largest value (infinity for a
+/// float), Max→the smallest.
 pub(crate) fn identity_slice(count: usize, dtype: DataType, op: ReduceOp) -> Result<Vec<u8>> {
     match dtype {
         DataType::F32 => Ok(identity_slice_typed::<f32>(count, op)),
@@ -242,5 +243,76 @@ mod tests {
             .unwrap();
         }
         assert_eq!(dst, vec![11, 22, 33]);
+    }
+
+    /// Every 16-bit pattern against a few others: the vector paths give the
+    /// bits of a correctly rounded reduction, NaN for NaN.
+    #[test]
+    fn half_types_reduce_with_correct_rounding() {
+        let ops = [ReduceOp::Sum, ReduceOp::Prod, ReduceOp::Min, ReduceOp::Max];
+        let firsts: Vec<u16> = (0..=u16::MAX).collect();
+        let bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        for second in [
+            0x0000, 0x0001, 0x03ff, 0x3c01, 0x3f81, 0xbeef, 0x7c00, 0x7f80, 0x7fff,
+        ] {
+            for op in ops {
+                for dtype in [DataType::F16, DataType::BF16] {
+                    let mut dst = bytes(&firsts);
+                    let src = bytes(&vec![second; firsts.len()]);
+                    reduce_slice(&mut dst, &src, firsts.len(), dtype, op).unwrap();
+                    for (&a, got) in firsts.iter().zip(dst.as_chunks::<2>().0) {
+                        let got = u16::from_le_bytes(*got);
+                        let (x, y, want, nan) = if dtype == DataType::F16 {
+                            let (x, y) = (half::f16::from_bits(a), half::f16::from_bits(second));
+                            let r = f32::reduce(x.to_f32(), y.to_f32(), op);
+                            let got = half::f16::from_bits(got).is_nan();
+                            (
+                                x.to_f32(),
+                                y.to_f32(),
+                                half::f16::from_f32(r).to_bits(),
+                                got,
+                            )
+                        } else {
+                            let (x, y) = (half::bf16::from_bits(a), half::bf16::from_bits(second));
+                            let r = f32::reduce(x.to_f32(), y.to_f32(), op);
+                            let got = half::bf16::from_bits(got).is_nan();
+                            (
+                                x.to_f32(),
+                                y.to_f32(),
+                                half::bf16::from_f32(r).to_bits(),
+                                got,
+                            )
+                        };
+                        let want_nan = f32::reduce(x, y, op).is_nan();
+                        // Min and max of two zeros may take either sign.
+                        let zeros = x == 0.0 && y == 0.0 && got & 0x7fff == 0;
+                        assert!(
+                            (want_nan && nan) || got == want || zeros,
+                            "{dtype} {op:?} {a:#06x} {second:#06x}: {got:#06x}, not {want:#06x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A NaN loses to a number at every position of a buffer.
+    #[test]
+    fn min_and_max_skip_nan_at_every_position() {
+        for count in [1, 5, 8, 16, 37] {
+            for op in [ReduceOp::Min, ReduceOp::Max] {
+                for (a, b) in [(f32::NAN, 2.0), (2.0, f32::NAN)] {
+                    let fill = |v: f32| -> Vec<u8> { v.to_le_bytes().repeat(count) };
+                    let mut dst = fill(a);
+                    reduce_slice(&mut dst, &fill(b), count, DataType::F32, op).unwrap();
+                    assert_eq!(dst, fill(2.0), "{count} x f32 {op:?}");
+
+                    let fill = |v: f32| -> Vec<u8> { f64::from(v).to_le_bytes().repeat(count) };
+                    let mut dst = fill(a);
+                    reduce_slice(&mut dst, &fill(b), count, DataType::F64, op).unwrap();
+                    assert_eq!(dst, fill(2.0), "{count} x f64 {op:?}");
+                }
+            }
+        }
     }
 }

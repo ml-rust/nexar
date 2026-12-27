@@ -22,8 +22,8 @@ pub(crate) unsafe fn reduce_f32_op_neon(dst: &mut [u8], src: &[u8], count: usize
             let r = match op {
                 ReduceOp::Sum => vaddq_f32(a, b),
                 ReduceOp::Prod => vmulq_f32(a, b),
-                ReduceOp::Min => vminq_f32(a, b),
-                ReduceOp::Max => vmaxq_f32(a, b),
+                ReduceOp::Min => vminnmq_f32(a, b),
+                ReduceOp::Max => vmaxnmq_f32(a, b),
             };
             vst1q_f32(dp.add(off), r);
         }
@@ -55,8 +55,8 @@ pub(crate) unsafe fn reduce_f64_op_neon(dst: &mut [u8], src: &[u8], count: usize
             let r = match op {
                 ReduceOp::Sum => vaddq_f64(a, b),
                 ReduceOp::Prod => vmulq_f64(a, b),
-                ReduceOp::Min => vminq_f64(a, b),
-                ReduceOp::Max => vmaxq_f64(a, b),
+                ReduceOp::Min => vminnmq_f64(a, b),
+                ReduceOp::Max => vmaxnmq_f64(a, b),
             };
             vst1q_f64(dp.add(off), r);
         }

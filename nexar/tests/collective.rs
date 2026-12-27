@@ -8,6 +8,7 @@ mod collective {
     mod exchange;
     mod iov;
     mod nonblocking;
+    mod oracle;
     mod reduce;
     mod rpc;
     mod rs_ag_allreduce;
