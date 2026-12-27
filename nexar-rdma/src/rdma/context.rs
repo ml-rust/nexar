@@ -5,6 +5,7 @@ use super::mr::{CompChannelFd, RdmaMr};
 use crate::ibverbs_sys::{self, ibv_access_flags};
 use nexar::error::{NexarError, Result};
 use nexar::types::Rank;
+use std::mem::ManuallyDrop;
 use std::os::raw::c_int;
 use std::ptr;
 use std::sync::Arc;
@@ -23,8 +24,9 @@ pub struct RdmaContext {
     send_channel: *mut ibverbs_sys::ibv_comp_channel,
     recv_channel: *mut ibverbs_sys::ibv_comp_channel,
     /// AsyncFd wrappers for event-driven CQ completion (non-blocking).
-    pub(super) send_async_fd: AsyncFd<CompChannelFd>,
-    pub(super) recv_async_fd: AsyncFd<CompChannelFd>,
+    /// Dropped manually in `Drop` before destroying the completion channels.
+    pub(super) send_async_fd: ManuallyDrop<AsyncFd<CompChannelFd>>,
+    pub(super) recv_async_fd: ManuallyDrop<AsyncFd<CompChannelFd>>,
 }
 
 unsafe impl Send for RdmaContext {}
@@ -124,7 +126,9 @@ impl RdmaContext {
                 ibverbs_sys::ibv_close_device(ctx);
             })?;
 
-            let send_async_fd = AsyncFd::new(send_fd).map_err(|e| {
+            // SAFETY: `send_channel` and `recv_channel` remain open until `Drop`
+            // manually drops both `AsyncFd` wrappers before destroying the channels.
+            let send_async_fd = ManuallyDrop::new(AsyncFd::register(send_fd).map_err(|e| {
                 ibverbs_sys::ibv_destroy_cq(recv_cq);
                 ibverbs_sys::ibv_destroy_cq(send_cq);
                 ibverbs_sys::ibv_destroy_comp_channel(recv_channel);
@@ -132,16 +136,22 @@ impl RdmaContext {
                 ibverbs_sys::ibv_dealloc_pd(pd);
                 ibverbs_sys::ibv_close_device(ctx);
                 NexarError::device(format!("RDMA: AsyncFd (send) failed: {e}"))
-            })?;
-            let recv_async_fd = AsyncFd::new(recv_fd).map_err(|e| {
-                ibverbs_sys::ibv_destroy_cq(recv_cq);
-                ibverbs_sys::ibv_destroy_cq(send_cq);
-                ibverbs_sys::ibv_destroy_comp_channel(recv_channel);
-                ibverbs_sys::ibv_destroy_comp_channel(send_channel);
-                ibverbs_sys::ibv_dealloc_pd(pd);
-                ibverbs_sys::ibv_close_device(ctx);
-                NexarError::device(format!("RDMA: AsyncFd (recv) failed: {e}"))
-            })?;
+            })?);
+            let recv_async_fd = match AsyncFd::register(recv_fd) {
+                Ok(fd) => ManuallyDrop::new(fd),
+                Err(e) => {
+                    drop(ManuallyDrop::into_inner(send_async_fd));
+                    ibverbs_sys::ibv_destroy_cq(recv_cq);
+                    ibverbs_sys::ibv_destroy_cq(send_cq);
+                    ibverbs_sys::ibv_destroy_comp_channel(recv_channel);
+                    ibverbs_sys::ibv_destroy_comp_channel(send_channel);
+                    ibverbs_sys::ibv_dealloc_pd(pd);
+                    ibverbs_sys::ibv_close_device(ctx);
+                    return Err(NexarError::device(format!(
+                        "RDMA: AsyncFd (recv) failed: {e}"
+                    )));
+                }
+            };
 
             Ok(Self {
                 ctx,
@@ -257,6 +267,9 @@ impl RdmaContext {
 impl Drop for RdmaContext {
     fn drop(&mut self) {
         unsafe {
+            // Deregister both AsyncFds before closing the underlying completion channels.
+            ManuallyDrop::drop(&mut self.send_async_fd);
+            ManuallyDrop::drop(&mut self.recv_async_fd);
             if !self.send_cq.is_null() {
                 ibverbs_sys::ibv_destroy_cq(self.send_cq);
             }
