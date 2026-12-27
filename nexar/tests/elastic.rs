@@ -143,3 +143,30 @@ async fn test_elastic_leave_asked_on_rank_0() {
 async fn test_elastic_leave_asked_on_the_leaving_rank() {
     rank_1_leaves(1).await;
 }
+
+#[tokio::test]
+async fn test_max_world_size_counts_only_present_nodes() {
+    let elastic = ElasticConfig {
+        max_world_size: 3,
+        ..ElasticConfig::default()
+    };
+    let adapter = Arc::new(CpuAdapter::new());
+    let bootstrap =
+        NexarClient::bootstrap_elastic(3, elastic, nexar::NexarConfig::default(), adapter)
+            .await
+            .unwrap();
+    let managers = &bootstrap.managers;
+
+    assert!(
+        managers[0].add_nodes(1).await.is_err(),
+        "the cluster is full"
+    );
+
+    managers[0].remove_node(1);
+    checkpoint_all(managers).await;
+    managers[0].add_nodes(1).await.expect("a place is free");
+    assert!(
+        managers[0].add_nodes(1).await.is_err(),
+        "the place is taken"
+    );
+}

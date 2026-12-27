@@ -292,7 +292,7 @@ impl NexarClient {
 
     /// Resolve a rank in this communicator to the original (global) rank.
     /// For the root communicator, this is identity.
-    pub(super) fn resolve_rank(&self, rank: Rank) -> Rank {
+    pub(crate) fn resolve_rank(&self, rank: Rank) -> Rank {
         self.rank_map.get(&rank).copied().unwrap_or(rank)
     }
 

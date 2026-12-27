@@ -1,6 +1,6 @@
 //! Post-formation join loop for elastic scaling.
 
-use crate::cluster::control::{read_control, tokens_match, write_control};
+use crate::cluster::control::{read_control, tokens_match, write_final};
 use crate::cluster::topology::ClusterMap;
 use crate::cluster::{PendingJoin, SeedNode};
 use crate::error::{NexarError, Result};
@@ -76,10 +76,12 @@ impl SeedNode {
                 _ => continue,
             };
 
-            let rank = next_rank.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-            if max_world_size > 0 && rank >= max_world_size {
-                next_rank.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            // Ranks are never reused, so only the map tells how many nodes are present.
+            let present = {
+                let map = cluster_map.lock().unwrap_or_else(|p| p.into_inner());
+                map.num_alive()
+            };
+            if max_world_size > 0 && present >= max_world_size as usize {
                 tracing::warn!("elastic join rejected: max world size {max_world_size} reached");
                 continue;
             }
@@ -90,6 +92,7 @@ impl SeedNode {
             } else {
                 listen_addr
             };
+            let rank = next_rank.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
             let (node_cert, node_key) = match ca.issue_cert("localhost") {
                 Ok(pair) => pair,
@@ -119,8 +122,11 @@ impl SeedNode {
                 observed_addr: conn.remote_address().ip().to_string(),
             };
 
-            if let Err(e) = write_control(&mut send, &welcome).await {
+            // The connection closes after this, which would discard an undelivered message.
+            if let Err(e) = write_final(&mut send, &welcome).await {
                 tracing::warn!("elastic join: send welcome failed: {e}");
+                let mut map = cluster_map.lock().unwrap_or_else(|p| p.into_inner());
+                map.remove_peer(rank);
                 continue;
             }
 

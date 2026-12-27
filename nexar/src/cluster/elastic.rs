@@ -5,6 +5,7 @@
 
 use crate::client::NexarClient;
 use crate::cluster::seed::PendingJoin;
+use crate::cluster::topology::ClusterMap;
 use crate::cluster::worker::NodeCredentials;
 use crate::config::NexarConfig;
 use crate::error::{NexarError, Result};
@@ -84,6 +85,8 @@ pub struct ElasticManager {
     nexar_config: Arc<NexarConfig>,
     /// TLS credentials for establishing mesh connections to new peers.
     credentials: NodeCredentials,
+    /// The seed's map of present nodes, when the seed runs in this process.
+    cluster_map: Option<Arc<StdMutex<ClusterMap>>>,
     /// Seed address for add_nodes testing helper.
     seed_addr: Option<SocketAddr>,
     /// Listeners for newly joined workers (kept alive so peers can connect).
@@ -101,6 +104,7 @@ impl Clone for ElasticManager {
             config: self.config.clone(),
             nexar_config: Arc::clone(&self.nexar_config),
             credentials: self.credentials.clone(),
+            cluster_map: self.cluster_map.clone(),
             seed_addr: self.seed_addr,
             new_worker_listeners: Arc::clone(&self.new_worker_listeners),
         }
@@ -129,9 +133,16 @@ impl ElasticManager {
             config,
             nexar_config: Arc::new(nexar_config),
             credentials,
+            cluster_map: None,
             seed_addr,
             new_worker_listeners: Arc::new(StdMutex::new(Vec::new())),
         }
+    }
+
+    /// Lets the seed learn which nodes left, so that it can give their places away.
+    pub(crate) fn with_cluster_map(mut self, map: Arc<StdMutex<ClusterMap>>) -> Self {
+        self.cluster_map = Some(map);
+        self
     }
 
     /// Subscribe to elastic events.
@@ -330,6 +341,13 @@ impl ElasticManager {
             joined: (staying..new_world_size).collect(),
             left: left.clone(),
         };
+        if let Some(map) = &self.cluster_map {
+            let mut map = map.lock().unwrap_or_else(|p| p.into_inner());
+            for &rank in left {
+                // The seed knows nodes by the rank it gave them.
+                map.remove_peer(client.resolve_rank(rank));
+            }
+        }
         if left.contains(&client.rank()) {
             return Ok(event);
         }

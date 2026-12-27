@@ -30,6 +30,8 @@
 - `ElasticManager::elastic_checkpoint` applies a request made on any one rank, where it hung unless every rank had one.
 - A rank that leaves at an elastic checkpoint gets the `ElasticEvent` that names it, and the others get their new rank in `new_rank`.
 - Elastic checkpoints honor `min_world_size`.
+- `ElasticConfig::max_world_size` counts the nodes present, where nodes that had left still took up places.
+- A node that joins an elastic cluster gets its rank and certificate, where the seed could close the connection before they arrived.
 - A silent connection no longer blocks the seed from accepting joining nodes.
 - `reduce_scatter` gives rank `i` the `i`-th chunk, as documented. It gave the chunk of the next rank, so remove any shift you added to correct for it.
 - An allreduce of 8 MiB or more reduces every element. With 64-bit types and some sizes it left out elements at segment boundaries.

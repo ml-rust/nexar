@@ -48,11 +48,10 @@ impl NexarClient {
         let max_world = elastic_config.max_world_size;
 
         let pj = Arc::clone(&pending_joins);
+        let map = Arc::clone(&cluster_map);
         let seed = local.seed;
         tokio::spawn(async move {
-            let _ = seed
-                .accept_elastic(ca, next_rank, max_world, pj, cluster_map)
-                .await;
+            let _ = seed.accept_elastic(ca, next_rank, max_world, pj, map).await;
         });
 
         let managers = local
@@ -67,6 +66,7 @@ impl NexarClient {
                     Arc::clone(&pending_joins),
                     Some(seed_addr),
                 )
+                .with_cluster_map(Arc::clone(&cluster_map))
             })
             .collect();
 
