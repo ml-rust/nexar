@@ -1,62 +1,62 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-12-27
 
 ### Breaking
 
-- `PROTOCOL_VERSION` is 3, because the messages of the collectives changed. Update every node of a cluster together.
-- `nexar-nccl`: `form_hierarchical_comm` needs a client with a host memory adapter such as `CpuAdapter`, and returns an error for others.
-- `nexar-nccl`: `NodeTopology` has a new public field, `nodes`. Build one with `NodeTopology::from_hostnames`.
-- `nexar-nccl`: `HierarchicalComm::staging_stream` is gone. It returned the NCCL stream.
-- `nexar-nccl`: the buffers of `HierarchicalComm::allgather` must not overlap.
-- `ElasticManager::add_nodes` returns the new nodes as `JoiningNode`s. Run `joined` on each at the same time as the next checkpoint.
+- The wire protocol version is now 3 because collective message formats changed, so update every node in a cluster together.
+- Forming a hierarchical NCCL communicator now requires a client with a host memory adapter and returns an error for other adapters.
+- The NCCL node topology type now includes a public nodes field and should be built from hostnames.
+- The staging stream accessor on the hierarchical NCCL communicator was removed.
+- Input and output buffers for hierarchical NCCL allgather must not overlap.
+- Adding nodes to an elastic cluster now returns joining node handles that must complete joining alongside the next checkpoint.
 
 ### Added
 
-- `JoiningNode` lets a new process join a running elastic cluster at its next checkpoint and take part in the collectives.
-- `NexarClient::current_ranks` turns the original ranks of `failure_watch` into ranks of a rebuilt communicator.
-- `nexar-nccl`: `HierarchicalComm::reduce_scatter`.
-- `nexar-nccl`: `form_hierarchical_comm_on` takes node names of your own, for containers that share a hostname.
-- `nexar-nccl`: `HierarchicalComm::rail` links the ranks of one local index across nodes.
+- New processes can now join a running elastic cluster at the next checkpoint and participate in collectives.
+- Clients can now map original failure-watch ranks to current ranks after a communicator is rebuilt.
+- Hierarchical NCCL communicators now provide reduce-scatter.
+- Hierarchical NCCL communicators can now be formed with caller-provided node names for containers that share a hostname.
+- Hierarchical NCCL communicators now expose a rail communicator linking ranks with the same local index across nodes.
 
 ### Changed
 
-- A compressed allreduce whose compressor leaves elements out accepts only `ReduceOp::Sum`, and returns an error for the others.
-- `exclusive_scan` gives rank 0 an infinity as the identity of a float `Min` or `Max`.
-- Tags with the top bit set are reserved for collectives. Use smaller ones with `send_bytes_tagged`.
+- Compressed allreduce with compressors that drop elements now accepts only sum reduction and returns an error for other operations.
+- Exclusive scan now gives rank zero an infinity identity for floating-point minimum and maximum reductions.
+- Tags with the highest bit set are now reserved for collectives, so use smaller tags for tagged byte sends.
 
 ### Fixed
 
-- Automatic recovery runs once per failure and excludes only failed nodes. After the first recovery it repeated without end and could exclude a live node.
-- Recovery keeps a failure that arrives while an agreement starts, and ignores votes from an earlier recovery.
-- `ElasticManager::elastic_checkpoint` applies a request made on any one rank, where it hung unless every rank had one.
-- A rank that leaves at an elastic checkpoint gets the `ElasticEvent` that names it, and the others get their new rank in `new_rank`.
-- Elastic checkpoints honor `min_world_size`.
-- `ElasticConfig::max_world_size` counts the nodes present, where nodes that had left still took up places.
-- A node that joins an elastic cluster gets its rank and certificate, where the seed could close the connection before they arrived.
-- An elastic checkpoint goes on without a joining node that does not respond.
-- A silent connection no longer blocks the seed from accepting joining nodes.
-- `reduce_scatter` gives rank `i` the `i`-th chunk, as documented. It gave the chunk of the next rank, so remove any shift you added to correct for it.
-- An allreduce of 8 MiB or more reduces every element. With 64-bit types and some sizes it left out elements at segment boundaries.
-- Compressed allreduce adds each contribution once. With three or more ranks it added some twice.
-- Compressed allreduce gives the same bits on every rank.
-- Compressed allreduce returns an error for a malformed contribution from a peer. It panicked.
-- `RandomKCompressor` accumulates the residual in the tensor's own type. It added integer and 16-bit float tensors as `f32` or as bytes.
-- `BF16` reductions round to nearest on x86-64. They rounded toward zero.
-- `F16` reductions keep values below 2^-14 and round ties to even. The last few elements of a buffer lost them.
-- A `BF16` NaN stays a NaN when it is reduced. Some became zero.
-- `Min` and `Max` skip a NaN at every position of a float buffer. The result depended on the position.
-- `TopKCompressor` sends a NaN first. Before, it could leave the selection in any order.
-- Non-blocking collectives that run at the same time no longer share tags.
-- The TCP bulk sidecar frees a tag's queue once it is empty. It kept one queue for every round of every collective.
-- `nexar-nccl`: an allreduce of 256 KiB or more reduces every GPU's part across nodes. Only the part of each node's first GPU was, so the results of clusters with several nodes and several GPUs per node were wrong.
-- `nexar-nccl`: `broadcast`, `reduce` and `allgather` between nodes copy through host memory. They handed device pointers to code that reads host memory.
-- `nexar-nccl`: collectives work when the ranks of a node are not consecutive, and `allgather` when nodes have different numbers of GPUs.
-- `nexar-nccl`: `form_hierarchical_comm` no longer hangs when it runs on an async worker thread.
-- `nexar-nccl`: `barrier` waits for every rank on a single node too.
-- `nexar-nccl`: an NCCL error names its cause.
-- A `KRegular` topology works with a degree of `2 * world_size` or more. A rank became its own neighbor, or the program panicked.
-- `scan` and `exclusive_scan` give the right result over a sparse topology when relayed messages arrive out of order.
+- Automatic recovery now runs once per failure and excludes only failed nodes instead of repeating endlessly or dropping live nodes.
+- Recovery now preserves failures that arrive while agreement starts and ignores votes from earlier recoveries.
+- Elastic checkpoints now apply resize requests initiated on any single rank instead of hanging unless every rank requests one.
+- Leaving ranks now receive the elastic event naming them, and remaining ranks receive their updated rank.
+- Elastic checkpoints now enforce the minimum world size.
+- Elastic maximum world size now counts only currently present nodes rather than nodes that already left.
+- Newly joining elastic nodes now reliably receive their assigned rank and certificate before the seed closes the connection.
+- Elastic checkpoints now proceed without stalling when a joining node does not respond.
+- Silent connections no longer block the seed from accepting new joining nodes.
+- Reduce-scatter now delivers the matching chunk to each rank instead of shifting to the next rank.
+- Allreduce operations of 8 MiB or larger now reduce every element across segment boundaries for 64-bit types and all sizes.
+- Compressed allreduce now adds each rank's contribution once instead of double-counting with three or more ranks.
+- Compressed allreduce now produces identical bits on every rank.
+- Compressed allreduce now returns an error on malformed peer contributions instead of panicking.
+- Random-k compression now accumulates residuals in the tensor's own element type rather than reinterpreting integers or 16-bit floats.
+- Brain float 16-bit reductions on x86-64 now round to nearest instead of truncating toward zero.
+- Half-precision 16-bit reductions now preserve subnormal values and round ties to even at buffer tails.
+- Brain float 16-bit NaN values now remain NaN during reductions instead of becoming zero.
+- Minimum and maximum reductions now skip NaN values consistently regardless of buffer position.
+- Top-k compression now prioritizes NaN values deterministically.
+- Concurrent non-blocking collectives no longer collide on message tags.
+- The TCP bulk transport now releases each tag's queue once empty instead of retaining queues indefinitely.
+- Cross-node NCCL allreduce of 256 KiB or larger now reduces every GPU's partition rather than only each node's first GPU.
+- Cross-node NCCL broadcast, reduce, and allgather now stage through host memory instead of passing device pointers to host readers.
+- NCCL collectives now handle non-consecutive node ranks and uneven GPU counts per node during allgather.
+- Forming a hierarchical NCCL communicator no longer hangs when invoked on an async worker thread.
+- NCCL barrier now waits for every rank on single-node clusters as well.
+- NCCL errors now include their underlying cause.
+- Regular sparse topologies now handle degrees of at least twice the world size without self-neighbors or panics.
+- Inclusive and exclusive scans now produce correct results on sparse topologies when relayed messages arrive out of order.
 
 ## [0.2.1] - 2026-11-06
 
