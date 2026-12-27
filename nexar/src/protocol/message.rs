@@ -108,18 +108,24 @@ pub enum NexarMessage {
     SplitRequest { color: u32, key: u32 },
 
     /// Recovery vote: a survivor sends its view of dead ranks to the leader.
+    /// `epoch` is the comm_id of the failed communicator.
     RecoveryVote { epoch: u64, dead_ranks: Vec<Rank> },
 
     /// Recovery agreement: the leader broadcasts the agreed dead set to all survivors.
     RecoveryAgreement { epoch: u64, dead_ranks: Vec<Rank> },
 
     /// Elastic checkpoint: this rank is at a safe point for resize.
-    /// New nodes send this to rank 0 after connecting to all existing peers.
-    /// Existing nodes send this when the training loop calls elastic_checkpoint().
-    ElasticCheckpoint { epoch: u64 },
+    /// Every rank but 0 sends this to rank 0 when the training loop calls
+    /// elastic_checkpoint(), with the changes requested on that rank.
+    ElasticCheckpoint {
+        epoch: u64,
+        joining: Vec<(Rank, String)>,
+        leaving: Vec<Rank>,
+    },
 
-    /// Elastic checkpoint ack: sent by rank 0 when all ranks (old + new) checked in.
+    /// Elastic checkpoint ack: sent by rank 0 when all ranks checked in.
     /// Contains the full delta: who's joining, who's leaving, new world size.
+    /// Without a change, both lists are empty.
     ElasticCheckpointAck {
         epoch: u64,
         joining: Vec<(Rank, String)>,
@@ -258,7 +264,11 @@ mod tests {
                 epoch: 1,
                 dead_ranks: vec![2, 3],
             },
-            NexarMessage::ElasticCheckpoint { epoch: 5 },
+            NexarMessage::ElasticCheckpoint {
+                epoch: 5,
+                joining: vec![(4, "127.0.0.1:9000".into())],
+                leaving: vec![2],
+            },
             NexarMessage::ElasticCheckpointAck {
                 epoch: 5,
                 joining: vec![(4, "127.0.0.1:9000".into())],

@@ -296,9 +296,21 @@ impl NexarClient {
         self.rank_map.get(&rank).copied().unwrap_or(rank)
     }
 
+    /// The ranks in this communicator of the nodes with the given `original` ranks.
+    ///
+    /// A node that is not part of this communicator has none, so an earlier rebuild has
+    /// already dealt with it.
+    pub fn current_ranks(&self, original: &[Rank]) -> Vec<Rank> {
+        (0..self.world_size)
+            .filter(|&rank| original.contains(&self.resolve_rank(rank)))
+            .collect()
+    }
+
     /// Get a receiver that notifies when peers are detected as failed.
     ///
-    /// The receiver yields the current list of dead peer ranks whenever it changes.
+    /// The receiver yields the list of every peer that failed so far, whenever it changes.
+    /// The list holds ranks of the original communicator. On a client that a rebuild or a
+    /// split returned, pass it to [`current_ranks`](Self::current_ranks) first.
     /// Use `.changed().await` to wait for the next failure event.
     pub fn failure_watch(&self) -> watch::Receiver<Vec<Rank>> {
         self.failure_rx.clone()

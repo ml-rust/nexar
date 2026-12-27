@@ -94,3 +94,52 @@ async fn test_elastic_noop_checkpoint() {
     // Verify cluster still works after no-op checkpoint.
     verify_allreduce(&bootstrap.managers, 2).await;
 }
+
+/// Runs one checkpoint on every manager and returns the results in order.
+async fn checkpoint_all(
+    managers: &[nexar::ElasticManager],
+) -> Vec<nexar::Result<Option<nexar::ElasticEvent>>> {
+    let all = managers.iter().map(|m| m.elastic_checkpoint());
+    let all = futures::future::join_all(all);
+    tokio::time::timeout(std::time::Duration::from_secs(10), all)
+        .await
+        .expect("checkpoint hangs")
+}
+
+/// `asked` is the rank whose manager gets the request that rank 1 leaves.
+async fn rank_1_leaves(asked: usize) {
+    let config = nexar::NexarConfig {
+        elastic_checkpoint_timeout: std::time::Duration::from_secs(3),
+        ..Default::default()
+    };
+    let adapter = Arc::new(CpuAdapter::new());
+    let bootstrap = NexarClient::bootstrap_elastic(3, ElasticConfig::default(), config, adapter)
+        .await
+        .unwrap();
+    let mut managers = bootstrap.managers;
+
+    managers[asked].remove_node(1);
+    for (rank, result) in checkpoint_all(&managers).await.into_iter().enumerate() {
+        let event = result.unwrap().expect("a resize");
+        assert_eq!(event.left, [1]);
+        assert_eq!((event.old_world_size, event.new_world_size), (3, 2));
+        assert_eq!(event.new_rank, [0, 1, 1][rank]);
+    }
+    managers.remove(1);
+    verify_allreduce(&managers, 2).await;
+
+    // The next checkpoint has nothing left to do.
+    for result in checkpoint_all(&managers).await {
+        assert!(result.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn test_elastic_leave_asked_on_rank_0() {
+    rank_1_leaves(0).await;
+}
+
+#[tokio::test]
+async fn test_elastic_leave_asked_on_the_leaving_rank() {
+    rank_1_leaves(1).await;
+}

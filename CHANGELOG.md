@@ -12,6 +12,7 @@
 
 ### Added
 
+- `NexarClient::current_ranks` turns the original ranks of `failure_watch` into ranks of a rebuilt communicator.
 - `nexar-nccl`: `HierarchicalComm::reduce_scatter`.
 - `nexar-nccl`: `form_hierarchical_comm_on` takes node names of your own, for containers that share a hostname.
 - `nexar-nccl`: `HierarchicalComm::rail` links the ranks of one local index across nodes.
@@ -24,6 +25,12 @@
 
 ### Fixed
 
+- Automatic recovery runs once per failure and excludes only failed nodes. After the first recovery it repeated without end and could exclude a live node.
+- Recovery keeps a failure that arrives while an agreement starts, and ignores votes from an earlier recovery.
+- `ElasticManager::elastic_checkpoint` applies a request made on any one rank, where it hung unless every rank had one.
+- A rank that leaves at an elastic checkpoint gets the `ElasticEvent` that names it, and the others get their new rank in `new_rank`.
+- Elastic checkpoints honor `min_world_size`.
+- A silent connection no longer blocks the seed from accepting joining nodes.
 - `reduce_scatter` gives rank `i` the `i`-th chunk, as documented. It gave the chunk of the next rank, so remove any shift you added to correct for it.
 - An allreduce of 8 MiB or more reduces every element. With 64-bit types and some sizes it left out elements at segment boundaries.
 - Compressed allreduce adds each contribution once. With three or more ranks it added some twice.

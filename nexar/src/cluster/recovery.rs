@@ -116,7 +116,10 @@ impl RecoveryOrchestrator {
                 }
             }
 
-            let dead_ranks: Vec<Rank> = failure_rx.borrow_and_update().clone();
+            // The list holds original ranks, and every failure since the start. Nodes that
+            // an earlier recovery excluded have no rank in the current communicator.
+            let failed = failure_rx.borrow_and_update().clone();
+            let dead_ranks = self.client.lock().await.current_ranks(&failed);
             if dead_ranks.is_empty() {
                 continue;
             }
@@ -160,8 +163,10 @@ impl RecoveryOrchestrator {
             let world_size = client.world_size();
             let recovery_timeout = client.config.recovery_timeout;
             let mut failure_rx = client.failure_watch();
-            // Mark current state as seen so changed() only fires for NEW failures.
-            failure_rx.borrow_and_update();
+            // Take the failures so far, and mark them seen so changed() only fires for NEW
+            // ones. One can arrive between the caller's read and this one.
+            let failed = failure_rx.borrow_and_update().clone();
+            dead_set.extend(client.current_ranks(&failed));
 
             let all_ranks: BTreeSet<Rank> = (0..world_size).collect();
             let alive: BTreeSet<Rank> = all_ranks.difference(&dead_set).copied().collect();
@@ -182,13 +187,7 @@ impl RecoveryOrchestrator {
                     result = agreement_fut => result,
                     _ = failure_rx.changed() => {
                         // New failure detected — merge and retry.
-                        let latest: BTreeSet<Rank> =
-                            failure_rx.borrow().iter().copied().collect();
-                        dead_set.extend(latest);
-                        tracing::warn!(
-                            "new failure detected during agreement, restarting with {:?}",
-                            dead_set
-                        );
+                        tracing::warn!("new failure detected during agreement, restarting");
                         continue;
                     }
                 }
@@ -209,6 +208,12 @@ impl RecoveryOrchestrator {
 
             let client = self.client.lock().await;
             let old_rank = client.rank();
+            if agreed_dead.contains(&old_rank) {
+                return Err(NexarError::Recovery {
+                    dead_ranks: agreed_dead,
+                    message: format!("the other nodes excluded this one, rank {old_rank}"),
+                });
+            }
             match client.rebuild_excluding(&agreed_dead).await {
                 Ok(new_client) => {
                     let new_rank = new_client.rank();
@@ -248,12 +253,8 @@ impl RecoveryOrchestrator {
         my_dead_view: &[Rank],
         timeout: std::time::Duration,
     ) -> Result<Vec<Rank>> {
-        let epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-
         let client = self.client.lock().await;
+        let epoch = client.comm_id();
 
         if my_rank == leader {
             run_leader_agreement(&client, epoch, alive, my_dead_view, timeout).await
@@ -276,7 +277,7 @@ async fn run_leader_agreement(
 
     let other_survivors: Vec<Rank> = alive.iter().copied().filter(|&r| r != my_rank).collect();
     for &src in &other_survivors {
-        let vote_dead = tokio::time::timeout(timeout, recv_recovery_vote(client, src))
+        let vote_dead = tokio::time::timeout(timeout, recv_recovery_vote(client, src, epoch))
             .await
             .map_err(|_| NexarError::Recovery {
                 dead_ranks: union_dead.iter().copied().collect(),
@@ -292,8 +293,9 @@ async fn run_leader_agreement(
         dead_ranks: agreed.clone(),
     };
     for &dst in &other_survivors {
-        let peer = client.peer(dst)?;
-        peer.send_message(&agreement, Priority::Critical).await?;
+        client
+            .send_message_to(dst, &agreement, Priority::Critical)
+            .await?;
     }
 
     Ok(agreed)
@@ -311,10 +313,11 @@ async fn run_follower_agreement(
         epoch,
         dead_ranks: my_dead_view.to_vec(),
     };
-    let leader_peer = client.peer(leader)?;
-    leader_peer.send_message(&vote, Priority::Critical).await?;
+    client
+        .send_message_to(leader, &vote, Priority::Critical)
+        .await?;
 
-    let agreed = tokio::time::timeout(timeout, recv_recovery_agreement(client, leader))
+    let agreed = tokio::time::timeout(timeout, recv_recovery_agreement(client, leader, epoch))
         .await
         .map_err(|_| NexarError::Recovery {
             dead_ranks: my_dead_view.to_vec(),
@@ -325,8 +328,11 @@ async fn run_follower_agreement(
 }
 
 /// Receive a `RecoveryVote` from `src`. Other control messages stay queued.
-async fn recv_recovery_vote(client: &NexarClient, src: Rank) -> Result<Vec<Rank>> {
-    match client.recv_control(src, ControlKey::RecoveryVote).await? {
+async fn recv_recovery_vote(client: &NexarClient, src: Rank, epoch: u64) -> Result<Vec<Rank>> {
+    match client
+        .recv_control_from(src, ControlKey::RecoveryVote { epoch })
+        .await?
+    {
         NexarMessage::RecoveryVote { dead_ranks, .. } => Ok(dead_ranks),
         other => Err(NexarError::DecodeFailed(format!(
             "control key RecoveryVote carried {other:?}"
@@ -335,9 +341,13 @@ async fn recv_recovery_vote(client: &NexarClient, src: Rank) -> Result<Vec<Rank>
 }
 
 /// Receive a `RecoveryAgreement` from `leader`. Other control messages stay queued.
-async fn recv_recovery_agreement(client: &NexarClient, leader: Rank) -> Result<Vec<Rank>> {
+async fn recv_recovery_agreement(
+    client: &NexarClient,
+    leader: Rank,
+    epoch: u64,
+) -> Result<Vec<Rank>> {
     match client
-        .recv_control(leader, ControlKey::RecoveryAgreement)
+        .recv_control_from(leader, ControlKey::RecoveryAgreement { epoch })
         .await?
     {
         NexarMessage::RecoveryAgreement { dead_ranks, .. } => Ok(dead_ranks),

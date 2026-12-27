@@ -69,11 +69,6 @@ impl NexarClient {
         }
     }
 
-    /// Receive the control message with key `key` from a direct peer.
-    pub(crate) async fn recv_control(&self, src: Rank, key: ControlKey) -> Result<NexarMessage> {
-        self.router(src)?.recv_control(src, key).await
-    }
-
     /// Receive the next RPC request from the rpc_requests lane for a given peer.
     pub async fn recv_rpc_request(&self, src: Rank) -> Result<NexarMessage> {
         self.router(src)?.recv_rpc_request(src).await

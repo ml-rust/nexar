@@ -131,9 +131,14 @@ pub enum ControlKey {
         comm_id: u64,
         epoch: u64,
     },
-    /// Recovery epochs differ between ranks, so the key carries none.
-    RecoveryVote,
-    RecoveryAgreement,
+    /// The epoch is the comm_id of the failed communicator, which every survivor shares.
+    /// A vote left over from an earlier recovery holds ranks from before the renumbering.
+    RecoveryVote {
+        epoch: u64,
+    },
+    RecoveryAgreement {
+        epoch: u64,
+    },
     ElasticCheckpoint {
         epoch: u64,
     },
@@ -150,9 +155,13 @@ impl ControlKey {
             NexarMessage::BarrierAck { epoch, comm_id } => {
                 Some(Self::BarrierAck { comm_id, epoch })
             }
-            NexarMessage::RecoveryVote { .. } => Some(Self::RecoveryVote),
-            NexarMessage::RecoveryAgreement { .. } => Some(Self::RecoveryAgreement),
-            NexarMessage::ElasticCheckpoint { epoch } => Some(Self::ElasticCheckpoint { epoch }),
+            NexarMessage::RecoveryVote { epoch, .. } => Some(Self::RecoveryVote { epoch }),
+            NexarMessage::RecoveryAgreement { epoch, .. } => {
+                Some(Self::RecoveryAgreement { epoch })
+            }
+            NexarMessage::ElasticCheckpoint { epoch, .. } => {
+                Some(Self::ElasticCheckpoint { epoch })
+            }
             NexarMessage::ElasticCheckpointAck { epoch, .. } => {
                 Some(Self::ElasticCheckpointAck { epoch })
             }

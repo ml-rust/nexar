@@ -3,7 +3,7 @@
 use crate::cluster::control::{read_control, tokens_match, write_control};
 use crate::cluster::topology::ClusterMap;
 use crate::cluster::{PendingJoin, SeedNode};
-use crate::error::Result;
+use crate::error::{NexarError, Result};
 use crate::protocol::NexarMessage;
 use crate::transport::tls::ClusterCa;
 use crate::types::PROTOCOL_VERSION;
@@ -33,18 +33,23 @@ impl SeedNode {
                 }
             };
 
-            let (mut send, mut recv) = match conn.accept_bi().await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::warn!("elastic accept_bi error: {e}");
+            // Joins run one at a time, so a silent connection must not hold up the next.
+            let hello = tokio::time::timeout(self.hello_timeout, async {
+                let (send, mut recv) = conn
+                    .accept_bi()
+                    .await
+                    .map_err(|e| NexarError::transport_with_source("accept control stream", e))?;
+                let msg = read_control(&mut recv).await?;
+                Ok::<_, NexarError>((send, msg))
+            });
+            let (mut send, msg) = match hello.await {
+                Ok(Ok(hello)) => hello,
+                Ok(Err(e)) => {
+                    tracing::warn!("elastic join: failed to read hello: {e}");
                     continue;
                 }
-            };
-
-            let msg = match read_control(&mut recv).await {
-                Ok(m) => m,
-                Err(e) => {
-                    tracing::warn!("elastic join: failed to read hello: {e}");
+                Err(_) => {
+                    tracing::warn!("elastic join: dropped a connection that sent no hello in time");
                     continue;
                 }
             };
@@ -119,13 +124,15 @@ impl SeedNode {
                 continue;
             }
 
-            pending_joins
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(PendingJoin {
+            let mut joins = pending_joins.lock().unwrap_or_else(|p| p.into_inner());
+            // `ElasticManager::add_nodes` can queue the node first, with its real address.
+            if !joins.iter().any(|join| join.rank == rank) {
+                joins.push(PendingJoin {
                     rank,
                     listen_addr: resolved_addr,
                 });
+            }
+            drop(joins);
 
             tracing::info!("elastic join: rank {rank} queued for next checkpoint");
         }

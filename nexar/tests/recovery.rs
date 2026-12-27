@@ -234,3 +234,57 @@ async fn test_cascading_failure() {
     let _ = h0.await;
     let _ = h1.await;
 }
+
+/// Runs `client` under an automatic orchestrator.
+fn recover_automatically(
+    client: NexarClient,
+) -> (
+    Arc<RecoveryOrchestrator>,
+    tokio::sync::broadcast::Receiver<nexar::RecoveryEvent>,
+) {
+    let (orch, events) = RecoveryOrchestrator::new(client, RecoveryPolicy::Automatic);
+    let orch = Arc::new(orch);
+    let running = Arc::clone(&orch);
+    tokio::spawn(async move { running.run().await });
+    (orch, events)
+}
+
+#[tokio::test]
+async fn test_recovery_after_renumbering_drops_only_dead_nodes() {
+    let mut clients = bootstrap_fast(4).await;
+    let c3 = clients.pop().unwrap();
+    let c2 = clients.pop().unwrap();
+    let c1 = clients.pop().unwrap();
+    let c0 = clients.pop().unwrap();
+
+    // Rank 1 dies, so ranks 2 and 3 become 1 and 2.
+    c1.close();
+    let mut nodes = [c0, c2, c3].map(recover_automatically);
+    for (new_rank, (_, events)) in nodes.iter_mut().enumerate() {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("first recovery")
+            .unwrap();
+        assert_eq!(event.dead_ranks, [1]);
+        assert_eq!((event.new_rank, event.new_world_size), (new_rank as u32, 3));
+    }
+
+    // The known failure starts no second recovery against the node that is rank 1 now.
+    for (_, events) in nodes.iter_mut() {
+        let again = tokio::time::timeout(Duration::from_millis(700), events.recv()).await;
+        assert!(again.is_err(), "recovered again: {again:?}");
+    }
+
+    // The node that began as rank 3 dies. The others know it as rank 2.
+    let last = nodes[2].0.client();
+    nodes[2].0.shutdown();
+    last.lock().await.close();
+    for (new_rank, (_, events)) in nodes[..2].iter_mut().enumerate() {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("second recovery")
+            .unwrap();
+        assert_eq!(event.dead_ranks, [2]);
+        assert_eq!((event.new_rank, event.new_world_size), (new_rank as u32, 2));
+    }
+}

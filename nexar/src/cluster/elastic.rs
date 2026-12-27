@@ -13,6 +13,7 @@ use crate::transport::lane::ControlKey;
 use crate::transport::tls::make_client_config_mtls;
 use crate::transport::{PeerConnection, TransportListener};
 use crate::types::{Priority, Rank};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -36,13 +37,25 @@ impl Default for ElasticConfig {
     }
 }
 
+/// The changes of one checkpoint: the seed's rank and address of each joining node, and
+/// the current ranks of the leaving ones.
+#[derive(Debug, Clone, Default)]
+struct Resize {
+    joining: Vec<(Rank, String)>,
+    leaving: Vec<Rank>,
+}
+
 /// Event emitted after a resize completes.
 #[derive(Debug, Clone)]
 pub struct ElasticEvent {
     pub old_world_size: u32,
     pub new_world_size: u32,
+    /// This node's rank after the resize. A node that left keeps its old one.
     pub new_rank: Rank,
+    /// Ranks after the resize of the nodes that joined.
     pub joined: Vec<Rank>,
+    /// Ranks before the resize of the nodes that left. A node that finds its own rank
+    /// here must stop using its client.
     pub left: Vec<Rank>,
 }
 
@@ -65,7 +78,7 @@ pub struct ElasticManager {
     client: Arc<Mutex<NexarClient>>,
     pending_joins: Arc<StdMutex<Vec<PendingJoin>>>,
     pending_leaves: Arc<StdMutex<Vec<Rank>>>,
-    checkpoint_epoch: AtomicU64,
+    checkpoint_epoch: Arc<AtomicU64>,
     event_tx: broadcast::Sender<ElasticEvent>,
     config: ElasticConfig,
     nexar_config: Arc<NexarConfig>,
@@ -83,7 +96,7 @@ impl Clone for ElasticManager {
             client: Arc::clone(&self.client),
             pending_joins: Arc::clone(&self.pending_joins),
             pending_leaves: Arc::clone(&self.pending_leaves),
-            checkpoint_epoch: AtomicU64::new(self.checkpoint_epoch.load(Ordering::Relaxed)),
+            checkpoint_epoch: Arc::clone(&self.checkpoint_epoch),
             event_tx: self.event_tx.clone(),
             config: self.config.clone(),
             nexar_config: Arc::clone(&self.nexar_config),
@@ -111,7 +124,7 @@ impl ElasticManager {
             client: Arc::new(Mutex::new(client)),
             pending_joins,
             pending_leaves: Arc::new(StdMutex::new(Vec::new())),
-            checkpoint_epoch: AtomicU64::new(0),
+            checkpoint_epoch: Arc::new(AtomicU64::new(0)),
             event_tx,
             config,
             nexar_config: Arc::new(nexar_config),
@@ -133,87 +146,108 @@ impl ElasticManager {
 
     /// Cooperative elastic checkpoint.
     ///
-    /// All ranks must call this between training steps. If there are pending
-    /// join/leave requests, the resize is coordinated via rank 0. If there
-    /// are no pending changes, this acts as a regular barrier.
+    /// All ranks must call this between training steps. Rank 0 collects the join and
+    /// leave requests of every rank and tells all of them the result, so a request on one
+    /// rank is enough. Without a request, this acts as a regular barrier.
+    ///
+    /// Requests that would leave fewer than `min_world_size` ranks are dropped with a
+    /// warning on rank 0.
     ///
     /// Returns `Ok(Some(event))` if a resize occurred, `Ok(None)` otherwise.
     pub async fn elastic_checkpoint(&self) -> Result<Option<ElasticEvent>> {
-        let joining: Vec<PendingJoin> = {
-            let mut pj = self.pending_joins.lock().unwrap_or_else(|p| p.into_inner());
-            std::mem::take(&mut *pj)
+        let requested = self.take_requests();
+        let resize = match self.agree_on_resize(&requested).await {
+            Ok(resize) => resize,
+            Err(e) => {
+                self.restore_requests(requested);
+                return Err(e);
+            }
         };
-        let leaving: Vec<Rank> = {
-            let mut pl = self
-                .pending_leaves
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            std::mem::take(&mut *pl)
-        };
-
-        if joining.is_empty() && leaving.is_empty() {
-            // No pending changes — run a regular barrier.
-            let client = self.client.lock().await;
-            client.barrier().await?;
+        if resize.joining.is_empty() && resize.leaving.is_empty() {
             return Ok(None);
         }
-
-        let (epoch, rank, old_world_size, timeout) = {
-            let client = self.client.lock().await;
-            let epoch = self.checkpoint_epoch.fetch_add(1, Ordering::Relaxed);
-            (
-                epoch,
-                client.rank(),
-                client.world_size(),
-                self.nexar_config.elastic_checkpoint_timeout,
-            )
-        };
-
-        let (joining_info, leaving_ranks, new_world_size) = if rank == 0 {
-            self.coordinate_as_rank0(epoch, old_world_size, timeout, &joining, &leaving)
-                .await?
-        } else {
-            self.participate_as_follower(epoch, timeout).await?
-        };
-
-        // Apply resize: rebuild the client with new topology.
-        let event = self
-            .apply_resize(
-                old_world_size,
-                new_world_size,
-                rank,
-                &joining_info,
-                &leaving_ranks,
-            )
-            .await?;
-
+        let event = self.apply_resize(&resize).await?;
         let _ = self.event_tx.send(event.clone());
         Ok(Some(event))
     }
 
-    /// Rank 0: collect checkpoints from all peers and broadcast ack.
+    fn take_requests(&self) -> Resize {
+        let mut joins = self.pending_joins.lock().unwrap_or_else(|p| p.into_inner());
+        let mut leaves = self
+            .pending_leaves
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Resize {
+            joining: std::mem::take(&mut *joins)
+                .into_iter()
+                .map(|join| (join.rank, join.listen_addr))
+                .collect(),
+            leaving: std::mem::take(&mut *leaves),
+        }
+    }
+
+    /// Queues the requests of a failed checkpoint again.
+    fn restore_requests(&self, requested: Resize) {
+        for (rank, listen_addr) in requested.joining {
+            let mut joins = self.pending_joins.lock().unwrap_or_else(|p| p.into_inner());
+            joins.push(PendingJoin { rank, listen_addr });
+        }
+        for rank in requested.leaving {
+            self.remove_node(rank);
+        }
+    }
+
+    /// Exchanges the requests of every rank. Returns the same resize on all of them.
+    async fn agree_on_resize(&self, requested: &Resize) -> Result<Resize> {
+        let client = self.client.lock().await;
+        let epoch = self.checkpoint_epoch.fetch_add(1, Ordering::Relaxed);
+        if client.rank() == 0 {
+            self.coordinate_as_rank0(&client, epoch, requested).await
+        } else {
+            self.participate_as_follower(&client, epoch, requested)
+                .await
+        }
+    }
+
+    /// Receives the control message `key` from `src`, up to the checkpoint timeout.
+    async fn recv_checkpoint(
+        &self,
+        client: &NexarClient,
+        src: Rank,
+        epoch: u64,
+        key: ControlKey,
+    ) -> Result<NexarMessage> {
+        let timeout = self.nexar_config.elastic_checkpoint_timeout;
+        tokio::time::timeout(timeout, client.recv_control_from(src, key))
+            .await
+            .map_err(|_| NexarError::ElasticTimeout {
+                epoch,
+                timeout_ms: timeout.as_millis() as u64,
+            })?
+    }
+
+    /// Rank 0: collect the requests of all peers and broadcast the resize.
     async fn coordinate_as_rank0(
         &self,
+        client: &NexarClient,
         epoch: u64,
-        old_world_size: u32,
-        timeout: std::time::Duration,
-        joining: &[PendingJoin],
-        leaving: &[Rank],
-    ) -> Result<(Vec<(Rank, String)>, Vec<Rank>, u32)> {
-        let client = self.client.lock().await;
+        requested: &Resize,
+    ) -> Result<Resize> {
+        let old_world_size = client.world_size();
+        let mut joining: BTreeMap<Rank, String> = requested.joining.iter().cloned().collect();
+        let mut leaving: BTreeSet<Rank> = requested.leaving.iter().copied().collect();
 
-        // Collect ElasticCheckpoint from all existing ranks 1..world_size.
-        for src_rank in 1..old_world_size {
+        for src in 1..old_world_size {
             let key = ControlKey::ElasticCheckpoint { epoch };
-            let msg = tokio::time::timeout(timeout, client.recv_control(src_rank, key))
-                .await
-                .map_err(|_| NexarError::ElasticTimeout {
-                    epoch,
-                    timeout_ms: timeout.as_millis() as u64,
-                })??;
-
-            match msg {
-                NexarMessage::ElasticCheckpoint { epoch: e } if e == epoch => {}
+            match self.recv_checkpoint(client, src, epoch, key).await? {
+                NexarMessage::ElasticCheckpoint {
+                    joining: joins,
+                    leaving: leaves,
+                    ..
+                } => {
+                    joining.extend(joins);
+                    leaving.extend(leaves);
+                }
                 other => {
                     return Err(NexarError::Elastic(format!(
                         "expected ElasticCheckpoint(epoch={epoch}), got {other:?}"
@@ -222,58 +256,55 @@ impl ElasticManager {
             }
         }
 
-        let joining_info: Vec<(Rank, String)> = joining
-            .iter()
-            .map(|pj| (pj.rank, pj.listen_addr.clone()))
-            .collect();
-        let new_world_size = old_world_size + joining.len() as u32 - leaving.len() as u32;
-
-        let ack = NexarMessage::ElasticCheckpointAck {
-            epoch,
-            joining: joining_info.clone(),
-            leaving: leaving.to_vec(),
-            new_world_size,
-        };
-
-        // Send ack to all existing ranks (except self and leaving).
-        for dest_rank in 1..old_world_size {
-            if leaving.contains(&dest_rank) {
-                continue;
-            }
-            let peer = client.peer(dest_rank)?;
-            peer.send_message(&ack, Priority::Critical).await?;
+        leaving.retain(|&rank| rank < old_world_size);
+        let mut new_world_size = old_world_size + joining.len() as u32 - leaving.len() as u32;
+        let minimum = self.config.min_world_size.max(1);
+        if !leaving.is_empty() && new_world_size < minimum {
+            tracing::warn!(?leaving, minimum, "elastic: too few ranks would stay");
+            new_world_size += leaving.len() as u32;
+            leaving.clear();
         }
 
-        Ok((joining_info, leaving.to_vec(), new_world_size))
+        let resize = Resize {
+            joining: joining.into_iter().collect(),
+            leaving: leaving.into_iter().collect(),
+        };
+        // The leaving ranks need the answer too: it tells them that they are out.
+        let ack = NexarMessage::ElasticCheckpointAck {
+            epoch,
+            joining: resize.joining.clone(),
+            leaving: resize.leaving.clone(),
+            new_world_size,
+        };
+        for dest in 1..old_world_size {
+            client
+                .send_message_to(dest, &ack, Priority::Critical)
+                .await?;
+        }
+        Ok(resize)
     }
 
-    /// Non-rank-0: send checkpoint to rank 0 and wait for ack.
+    /// Non-rank-0: send this rank's requests to rank 0 and wait for the resize.
     async fn participate_as_follower(
         &self,
+        client: &NexarClient,
         epoch: u64,
-        timeout: std::time::Duration,
-    ) -> Result<(Vec<(Rank, String)>, Vec<Rank>, u32)> {
-        let client = self.client.lock().await;
-
-        let checkpoint = NexarMessage::ElasticCheckpoint { epoch };
-        let peer0 = client.peer(0)?;
-        peer0.send_message(&checkpoint, Priority::Critical).await?;
+        requested: &Resize,
+    ) -> Result<Resize> {
+        let checkpoint = NexarMessage::ElasticCheckpoint {
+            epoch,
+            joining: requested.joining.clone(),
+            leaving: requested.leaving.clone(),
+        };
+        client
+            .send_message_to(0, &checkpoint, Priority::Critical)
+            .await?;
 
         let key = ControlKey::ElasticCheckpointAck { epoch };
-        let ack_msg = tokio::time::timeout(timeout, client.recv_control(0, key))
-            .await
-            .map_err(|_| NexarError::ElasticTimeout {
-                epoch,
-                timeout_ms: timeout.as_millis() as u64,
-            })??;
-
-        match ack_msg {
+        match self.recv_checkpoint(client, 0, epoch, key).await? {
             NexarMessage::ElasticCheckpointAck {
-                epoch: e,
-                joining,
-                leaving,
-                new_world_size,
-            } if e == epoch => Ok((joining, leaving, new_world_size)),
+                joining, leaving, ..
+            } => Ok(Resize { joining, leaving }),
             other => Err(NexarError::Elastic(format!(
                 "expected ElasticCheckpointAck(epoch={epoch}), got {other:?}"
             ))),
@@ -281,15 +312,27 @@ impl ElasticManager {
     }
 
     /// Apply resize: rebuild the client with the new topology and swap it in.
-    async fn apply_resize(
-        &self,
-        old_world_size: u32,
-        new_world_size: u32,
-        rank: Rank,
-        joined: &[(Rank, String)],
-        left: &[Rank],
-    ) -> Result<ElasticEvent> {
+    ///
+    /// A leaving rank keeps its client as it is.
+    async fn apply_resize(&self, resize: &Resize) -> Result<ElasticEvent> {
+        let Resize {
+            joining: joined,
+            leaving: left,
+        } = resize;
         let mut client = self.client.lock().await;
+        let old_world_size = client.world_size();
+        let staying = old_world_size - left.len() as u32;
+        let new_world_size = staying + joined.len() as u32;
+        let mut event = ElasticEvent {
+            old_world_size,
+            new_world_size,
+            new_rank: client.rank(),
+            joined: (staying..new_world_size).collect(),
+            left: left.clone(),
+        };
+        if left.contains(&client.rank()) {
+            return Ok(event);
+        }
 
         if !joined.is_empty() {
             let creds = &self.credentials;
@@ -301,7 +344,9 @@ impl ElasticManager {
 
             let mut new_peers: Vec<(Rank, Arc<PeerConnection>)> = Vec::new();
 
-            for &(new_rank, ref addr_str) in joined {
+            // The seed's ranks count every node that ever joined. The ranks of the
+            // communicator go on from the current world.
+            for (index, &(new_rank, ref addr_str)) in joined.iter().enumerate() {
                 let addr: SocketAddr = addr_str.parse().map_err(|e| {
                     NexarError::Elastic(format!(
                         "invalid listen address '{addr_str}' for rank {new_rank}: {e}"
@@ -333,7 +378,7 @@ impl ElasticManager {
 
                 let peer = Arc::new(PeerConnection::new(new_rank, conn));
                 peer.warm_stream_pool().await;
-                new_peers.push((new_rank, peer));
+                new_peers.push((old_world_size + index as u32, peer));
             }
 
             let rebuilt = client.rebuild_adding(new_peers).await?;
@@ -341,21 +386,17 @@ impl ElasticManager {
         }
 
         if !left.is_empty() {
-            let left_ranks: Vec<Rank> = left.to_vec();
-            let rebuilt = client.rebuild_excluding(&left_ranks).await?;
+            let rebuilt = client.rebuild_excluding(left).await?;
             *client = rebuilt;
         }
 
-        Ok(ElasticEvent {
-            old_world_size,
-            new_world_size,
-            new_rank: rank,
-            joined: joined.iter().map(|(r, _)| *r).collect(),
-            left: left.to_vec(),
-        })
+        event.new_rank = client.rank();
+        Ok(event)
     }
 
-    /// Queue a graceful departure for the given rank.
+    /// Queue a graceful departure for the given rank, at the next checkpoint.
+    ///
+    /// Any rank can ask, for itself or for another.
     pub fn remove_node(&self, rank: Rank) {
         self.pending_leaves
             .lock()
@@ -400,10 +441,11 @@ impl ElasticManager {
                 listen_addr,
             };
             new_joins.push(pj.clone());
-            self.pending_joins
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(pj);
+            // The seed queued the node at the address it saw, before this listener existed.
+            let mut joins = self.pending_joins.lock().unwrap_or_else(|p| p.into_inner());
+            joins.retain(|join| join.rank != pj.rank);
+            joins.push(pj);
+            drop(joins);
 
             // Keep the listener alive so peers can connect during apply_resize.
             let mut listeners = self

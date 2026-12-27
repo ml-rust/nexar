@@ -18,6 +18,10 @@ impl NexarClient {
     /// New ranks are appended after the existing world (no remapping of existing ranks).
     /// Returns a new `NexarClient` with `world_size += new_peers.len()`.
     ///
+    /// Each entry pairs the peer's rank in the new communicator with its connection. The
+    /// connection's own rank is the one the seed gave the node, and stays unique when
+    /// other nodes have left and the ranks were renumbered.
+    ///
     /// The new client shares the parent's QUIC connections and routers. Its
     /// own comm_id keeps its receive keys apart from the parent's.
     ///
@@ -49,14 +53,15 @@ impl NexarClient {
         // Merge existing peers + new peers.
         let mut merged_peers = HashMap::new();
         // Existing ranks keep their number; their routers are shared.
-        let mut rank_map = HashMap::new();
+        let mut rank_map: HashMap<_, _> = (0..self.world_size)
+            .map(|rank| (rank, self.resolve_rank(rank)))
+            .collect();
         let mut routers = HashMap::new();
 
         // Keep existing peers (keyed by their current rank, which stays the same).
         for (&peer_rank, peer) in &self.peers {
             merged_peers.insert(peer_rank, Arc::clone(peer));
             let global = self.resolve_rank(peer_rank);
-            rank_map.insert(peer_rank, global);
             if let Some(router) = self.routers.get(&global) {
                 routers.insert(global, Arc::clone(router));
             }
@@ -65,16 +70,17 @@ impl NexarClient {
         // Add new peers and spawn routers for them.
         let mut new_router_handles = Vec::new();
         for (rank, peer) in new_peers {
+            let original = peer.rank;
             let conn_clone = peer.conn.clone();
             self.mesh.add_conn(peer.conn.clone());
             let (router, handle) = PeerRouter::spawn_with_limits(
-                rank,
+                original,
                 conn_clone,
                 Arc::clone(&self._pool),
                 RouterLimits::from(&*self.config),
             );
-            routers.insert(rank, Arc::new(router));
-            rank_map.insert(rank, rank);
+            routers.insert(original, Arc::new(router));
+            rank_map.insert(rank, original);
             new_router_handles.push(handle);
             merged_peers.insert(rank, peer);
         }
