@@ -107,7 +107,6 @@ impl NexarClient {
             config: Arc::clone(&self.config),
             failure_tx: Arc::clone(&self.failure_tx),
             failure_rx: self.failure_rx.clone(),
-            _monitor_handle: None,
             routing_table: recompute_routing_table(&self.config.topology, new_rank, new_world_size),
             // Inherit parent's relay infrastructure for sparse topologies.
             // The parent's relay listeners are still running and deliver to these channels.

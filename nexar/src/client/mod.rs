@@ -8,6 +8,7 @@ mod byte_transport;
 mod collectives;
 mod collectives_nb;
 mod elastic;
+pub(crate) mod elastic_join;
 mod hash;
 mod messaging;
 mod rebuild;

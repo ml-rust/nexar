@@ -34,21 +34,31 @@ impl NexarClient {
         if new_peers.is_empty() {
             return Err(NexarError::Elastic("no new peers to add".into()));
         }
+        let ranks: Vec<Rank> = new_peers.iter().map(|&(rank, _)| rank).collect();
+        let comm_id = self.next_grown_comm_id(&ranks);
+        let client = self.adding(new_peers, comm_id).await;
+        client.watch_joined(&ranks);
+        Ok(client)
+    }
 
-        let new_world_size = self.world_size + new_peers.len() as u32;
-
-        // Generate a deterministic comm_id from the existing comm_id + joined ranks.
+    /// The comm_id of a communicator grown by `ranks`, the same on every rank.
+    pub(super) fn next_grown_comm_id(&self, ranks: &[Rank]) -> u64 {
         let rebuild_gen = self.split_generation.fetch_add(1, Ordering::Relaxed);
-        let new_comm_id = {
-            let mut parts: Vec<Vec<u8>> = vec![
-                self.comm_id.to_le_bytes().to_vec(),
-                rebuild_gen.to_le_bytes().to_vec(),
-            ];
-            for &(rank, _) in &new_peers {
-                parts.push(rank.to_le_bytes().to_vec());
-            }
-            fnv1a_comm_id(&parts)
-        };
+        let mut parts: Vec<Vec<u8>> = vec![
+            self.comm_id.to_le_bytes().to_vec(),
+            rebuild_gen.to_le_bytes().to_vec(),
+        ];
+        parts.extend(ranks.iter().map(|rank| rank.to_le_bytes().to_vec()));
+        fnv1a_comm_id(&parts)
+    }
+
+    /// This client with `new_peers` added, as the communicator `new_comm_id`.
+    pub(super) async fn adding(
+        &self,
+        new_peers: Vec<(Rank, Arc<PeerConnection>)>,
+        new_comm_id: u64,
+    ) -> NexarClient {
+        let new_world_size = self.world_size + new_peers.len() as u32;
 
         // Merge existing peers + new peers.
         let mut merged_peers = HashMap::new();
@@ -110,7 +120,6 @@ impl NexarClient {
             config: Arc::clone(&self.config),
             failure_tx: Arc::clone(&self.failure_tx),
             failure_rx: self.failure_rx.clone(),
-            _monitor_handle: None,
             routing_table: routing_table.clone(),
             relay_deliveries,
             _relay_handles: Vec::new(),
@@ -122,6 +131,6 @@ impl NexarClient {
             client.setup_relay(rt).await;
         }
 
-        Ok(client)
+        client
     }
 }

@@ -188,7 +188,7 @@ The client also exposes `all_reduce_host`, `all_reduce_device`, and the other `_
 ## Features
 
 - **Point-to-point:** tagged `send` and `recv` between any two ranks. A receive takes only its own tag, in send order. See [Receive semantics](#receive-semantics).
-- **Elastic membership:** `rebuild_adding` and `rebuild_excluding` change the communicator at run time.
+- **Elastic membership:** `rebuild_adding` and `rebuild_excluding` change the communicator at run time. With `bootstrap_elastic`, a new process joins through `JoiningNode` at the next checkpoint.
 - **Fault recovery:** `RecoveryPolicy::Automatic`, `Manual`, or `Abort`. Healthy ranks agree on the failed set and rebuild.
 - **Sparse topologies:** `TopologyStrategy::FullMesh`, `KRegular { degree }`, and `Hypercube`. Traffic to non-neighbors relays through peers.
 - **Compressed allreduce:** `TopKCompressor` and random-K gradient compression.

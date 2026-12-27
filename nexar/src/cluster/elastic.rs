@@ -7,15 +7,14 @@ use crate::client::NexarClient;
 use crate::cluster::seed::PendingJoin;
 use crate::cluster::topology::ClusterMap;
 use crate::cluster::worker::NodeCredentials;
+use crate::cluster::{ClusterConfig, JoiningNode};
 use crate::config::NexarConfig;
 use crate::error::{NexarError, Result};
 use crate::protocol::NexarMessage;
 use crate::transport::lane::ControlKey;
-use crate::transport::tls::make_client_config_mtls;
-use crate::transport::{PeerConnection, TransportListener};
 use crate::types::{Priority, Rank};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, broadcast};
@@ -89,8 +88,6 @@ pub struct ElasticManager {
     cluster_map: Option<Arc<StdMutex<ClusterMap>>>,
     /// Seed address for add_nodes testing helper.
     seed_addr: Option<SocketAddr>,
-    /// Listeners for newly joined workers (kept alive so peers can connect).
-    new_worker_listeners: Arc<StdMutex<Vec<(Rank, TransportListener)>>>,
 }
 
 impl Clone for ElasticManager {
@@ -106,7 +103,6 @@ impl Clone for ElasticManager {
             credentials: self.credentials.clone(),
             cluster_map: self.cluster_map.clone(),
             seed_addr: self.seed_addr,
-            new_worker_listeners: Arc::clone(&self.new_worker_listeners),
         }
     }
 }
@@ -135,13 +131,18 @@ impl ElasticManager {
             credentials,
             cluster_map: None,
             seed_addr,
-            new_worker_listeners: Arc::new(StdMutex::new(Vec::new())),
         }
     }
 
     /// Lets the seed learn which nodes left, so that it can give their places away.
     pub(crate) fn with_cluster_map(mut self, map: Arc<StdMutex<ClusterMap>>) -> Self {
         self.cluster_map = Some(map);
+        self
+    }
+
+    /// Starts at the checkpoint `epoch`, which the running nodes come to next.
+    pub(crate) fn at_epoch(self, epoch: u64) -> Self {
+        self.checkpoint_epoch.store(epoch, Ordering::Relaxed);
         self
     }
 
@@ -161,6 +162,8 @@ impl ElasticManager {
     /// leave requests of every rank and tells all of them the result, so a request on one
     /// rank is enough. Without a request, this acts as a regular barrier.
     ///
+    /// A joining node that does not respond is left out with a warning.
+    ///
     /// Requests that would leave fewer than `min_world_size` ranks are dropped with a
     /// warning on rank 0.
     ///
@@ -178,6 +181,9 @@ impl ElasticManager {
             return Ok(None);
         }
         let event = self.apply_resize(&resize).await?;
+        if event.joined.is_empty() && event.left.is_empty() {
+            return Ok(None);
+        }
         let _ = self.event_tx.send(event.clone());
         Ok(Some(event))
     }
@@ -341,75 +347,41 @@ impl ElasticManager {
             joined: (staying..new_world_size).collect(),
             left: left.clone(),
         };
-        if let Some(map) = &self.cluster_map {
-            let mut map = map.lock().unwrap_or_else(|p| p.into_inner());
-            for &rank in left {
-                // The seed knows nodes by the rank it gave them.
-                map.remove_peer(client.resolve_rank(rank));
-            }
-        }
+        // The seed knows nodes by the rank it gave them.
+        self.forget(left.iter().map(|&rank| client.resolve_rank(rank)));
         if left.contains(&client.rank()) {
             return Ok(event);
-        }
-
-        if !joined.is_empty() {
-            let creds = &self.credentials;
-            let ca_der = rustls::pki_types::CertificateDer::from(creds.ca_cert.clone());
-            let my_cert_der = rustls::pki_types::CertificateDer::from(creds.node_cert.clone());
-            let my_key_der = rustls::pki_types::PrivateKeyDer::try_from(creds.node_key.clone())
-                .map_err(|e| NexarError::Tls(format!("parse private key for mesh connect: {e}")))?;
-            let client_config = make_client_config_mtls(my_cert_der, my_key_der, &ca_der)?;
-
-            let mut new_peers: Vec<(Rank, Arc<PeerConnection>)> = Vec::new();
-
-            // The seed's ranks count every node that ever joined. The ranks of the
-            // communicator go on from the current world.
-            for (index, &(new_rank, ref addr_str)) in joined.iter().enumerate() {
-                let addr: SocketAddr = addr_str.parse().map_err(|e| {
-                    NexarError::Elastic(format!(
-                        "invalid listen address '{addr_str}' for rank {new_rank}: {e}"
-                    ))
-                })?;
-
-                let bind_addr = crate::cluster::worker::unspecified_for(addr);
-
-                let mut endpoint = quinn::Endpoint::client(bind_addr).map_err(|e| {
-                    NexarError::transport_with_source("bind client for new peer", e)
-                })?;
-                endpoint.set_default_client_config(client_config.clone());
-
-                let conn = endpoint
-                    .connect(addr, "localhost")
-                    .map_err(|e| {
-                        NexarError::transport_with_source(
-                            format!("connect to new rank {new_rank}"),
-                            e,
-                        )
-                    })?
-                    .await
-                    .map_err(|e| {
-                        NexarError::transport_with_source(
-                            format!("handshake with new rank {new_rank}"),
-                            e,
-                        )
-                    })?;
-
-                let peer = Arc::new(PeerConnection::new(new_rank, conn));
-                peer.warm_stream_pool().await;
-                new_peers.push((old_world_size + index as u32, peer));
-            }
-
-            let rebuilt = client.rebuild_adding(new_peers).await?;
-            *client = rebuilt;
         }
 
         if !left.is_empty() {
             let rebuilt = client.rebuild_excluding(left).await?;
             *client = rebuilt;
         }
-
         event.new_rank = client.rank();
+
+        if !joined.is_empty() {
+            let epoch = self.checkpoint_epoch.load(Ordering::Relaxed);
+            match client.grow(joined, epoch, &self.credentials).await {
+                Ok(grown) => *client = grown,
+                Err(e) => {
+                    tracing::warn!(?joined, "elastic: went on without the joining nodes: {e}");
+                    self.forget(joined.iter().map(|&(rank, _)| rank));
+                    event.joined.clear();
+                    event.new_world_size = staying;
+                }
+            }
+        }
         Ok(event)
+    }
+
+    /// Tells the seed that the nodes with these seed-assigned ranks are gone.
+    fn forget(&self, ranks: impl Iterator<Item = Rank>) {
+        if let Some(map) = &self.cluster_map {
+            let mut map = map.lock().unwrap_or_else(|p| p.into_inner());
+            for rank in ranks {
+                map.remove_peer(rank);
+            }
+        }
     }
 
     /// Queue a graceful departure for the given rank, at the next checkpoint.
@@ -422,57 +394,29 @@ impl ElasticManager {
             .push(rank);
     }
 
-    /// Add new nodes to the cluster (testing helper).
+    /// Start `count` new nodes in this process (testing helper).
     ///
-    /// Creates `count` new worker nodes that connect to the seed,
-    /// receive credentials, and are queued as pending joins.
-    pub async fn add_nodes(&self, count: u32) -> Result<Vec<PendingJoin>> {
+    /// They join at the next checkpoint. Run [`JoiningNode::joined`] of each at the same
+    /// time as that checkpoint. Another process joins with [`JoiningNode::connect`].
+    pub async fn add_nodes(&self, count: u32) -> Result<Vec<JoiningNode>> {
         let seed_addr = self.seed_addr.ok_or_else(|| {
             NexarError::Elastic("no seed address configured for add_nodes".into())
         })?;
-
-        let mut new_joins = Vec::new();
-
+        let loopback: IpAddr = if seed_addr.is_ipv4() {
+            Ipv4Addr::LOCALHOST.into()
+        } else {
+            Ipv6Addr::LOCALHOST.into()
+        };
+        let cfg = ClusterConfig::new(1)
+            .with_bind_addr(SocketAddr::new(loopback, 0))
+            .with_nexar(NexarConfig::clone(&self.nexar_config));
+        let adapter = self.client.lock().await.shared_adapter();
+        let mut nodes = Vec::new();
         for _ in 0..count {
-            let worker = crate::cluster::WorkerNode::connect(seed_addr).await?;
-
-            // Bind a mTLS listener so existing peers can connect to this new node.
-            let ca_der = rustls::pki_types::CertificateDer::from(worker.ca_cert.clone());
-            let cert_der = rustls::pki_types::CertificateDer::from(worker.node_cert.clone());
-            let key_der = rustls::pki_types::PrivateKeyDer::try_from(worker.node_key.clone())
-                .map_err(|e| NexarError::Tls(format!("parse new node private key: {e}")))?;
-
-            let bind_addr: SocketAddr = if seed_addr.is_ipv4() {
-                "127.0.0.1:0"
-            } else {
-                "[::1]:0"
-            }
-            .parse()
-            .expect("hardcoded socket addr");
-
-            let listener =
-                TransportListener::bind_with_mtls(bind_addr, cert_der, key_der, &ca_der)?;
-            let listen_addr = listener.local_addr().to_string();
-
-            let pj = PendingJoin {
-                rank: worker.rank,
-                listen_addr,
-            };
-            new_joins.push(pj.clone());
-            // The seed queued the node at the address it saw, before this listener existed.
-            let mut joins = self.pending_joins.lock().unwrap_or_else(|p| p.into_inner());
-            joins.retain(|join| join.rank != pj.rank);
-            joins.push(pj);
-            drop(joins);
-
-            // Keep the listener alive so peers can connect during apply_resize.
-            let mut listeners = self
-                .new_worker_listeners
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            listeners.push((worker.rank, listener));
+            let elastic = self.config.clone();
+            let adapter = Arc::clone(&adapter);
+            nodes.push(JoiningNode::connect(seed_addr, &cfg, elastic, adapter).await?);
         }
-
-        Ok(new_joins)
+        Ok(nodes)
     }
 }

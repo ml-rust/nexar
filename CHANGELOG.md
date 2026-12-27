@@ -9,9 +9,11 @@
 - `nexar-nccl`: `NodeTopology` has a new public field, `nodes`. Build one with `NodeTopology::from_hostnames`.
 - `nexar-nccl`: `HierarchicalComm::staging_stream` is gone. It returned the NCCL stream.
 - `nexar-nccl`: the buffers of `HierarchicalComm::allgather` must not overlap.
+- `ElasticManager::add_nodes` returns the new nodes as `JoiningNode`s. Run `joined` on each at the same time as the next checkpoint.
 
 ### Added
 
+- `JoiningNode` lets a new process join a running elastic cluster at its next checkpoint and take part in the collectives.
 - `NexarClient::current_ranks` turns the original ranks of `failure_watch` into ranks of a rebuilt communicator.
 - `nexar-nccl`: `HierarchicalComm::reduce_scatter`.
 - `nexar-nccl`: `form_hierarchical_comm_on` takes node names of your own, for containers that share a hostname.
@@ -32,6 +34,7 @@
 - Elastic checkpoints honor `min_world_size`.
 - `ElasticConfig::max_world_size` counts the nodes present, where nodes that had left still took up places.
 - A node that joins an elastic cluster gets its rank and certificate, where the seed could close the connection before they arrived.
+- An elastic checkpoint goes on without a joining node that does not respond.
 - A silent connection no longer blocks the seed from accepting joining nodes.
 - `reduce_scatter` gives rank `i` the `i`-th chunk, as documented. It gave the chunk of the next rank, so remove any shift you added to correct for it.
 - An allreduce of 8 MiB or more reduces every element. With 64-bit types and some sizes it left out elements at segment boundaries.

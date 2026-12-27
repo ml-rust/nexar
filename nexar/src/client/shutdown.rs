@@ -46,6 +46,7 @@ type ShutdownPeer = (
 pub(crate) struct MeshOwner {
     conns: Mutex<Vec<quinn::Connection>>,
     endpoints: Mutex<Vec<quinn::Endpoint>>,
+    monitors: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 impl MeshOwner {
@@ -65,6 +66,21 @@ impl MeshOwner {
             .push(endpoint);
     }
 
+    /// Run the heartbeat task `monitor` as long as the mesh.
+    pub(crate) fn add_monitor(&self, monitor: tokio::task::AbortHandle) {
+        self.monitors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(monitor);
+    }
+
+    fn stop_monitors(&self) {
+        let mut monitors = self.monitors.lock().unwrap_or_else(|p| p.into_inner());
+        for monitor in monitors.drain(..) {
+            monitor.abort();
+        }
+    }
+
     fn endpoints(&self) -> Vec<quinn::Endpoint> {
         self.endpoints
             .lock()
@@ -77,6 +93,7 @@ impl Drop for MeshOwner {
     /// Best effort and non-blocking: close every connection at once. Unlike
     /// [`NexarClient::shutdown`], this can discard data the peers did not acknowledge.
     fn drop(&mut self) {
+        self.stop_monitors();
         let conns = self.conns.get_mut().unwrap_or_else(|p| p.into_inner());
         for conn in conns.iter() {
             conn.close(VarInt::from_u32(DROP_CODE), b"client dropped");
@@ -107,12 +124,10 @@ impl NexarClient {
     /// A peer that answers with anything but the `DONE` byte, finishes or
     /// resets its stream first, or loses the connection without closing it
     /// also lands in that error.
-    pub async fn shutdown_with_timeout(mut self, timeout: Duration) -> Result<()> {
+    pub async fn shutdown_with_timeout(self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
-        if let Some(monitor) = self._monitor_handle.take() {
-            // A peer that closes during shutdown is not a failure.
-            monitor.abort();
-        }
+        // A peer that closes during shutdown is not a failure.
+        self.mesh.stop_monitors();
 
         let peers: Vec<ShutdownPeer> = self
             .peers

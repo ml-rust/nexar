@@ -216,6 +216,23 @@ impl WorkerNode {
         }
     }
 
+    /// Report this node's mesh address to the seed of a running cluster, which queues it for
+    /// the next elastic checkpoint.
+    pub(crate) async fn announce_elastic(&mut self, addr: String) -> Result<()> {
+        let rank = self.rank;
+        write_control(
+            &mut self.session.send,
+            &NexarMessage::MeshListen { rank, addr },
+        )
+        .await?;
+        match self.session.next("elastic join").await? {
+            NexarMessage::PeerTable { .. } => Ok(()),
+            other => Err(NexarError::DecodeFailed(format!(
+                "expected PeerTable from the seed, got {other:?}"
+            ))),
+        }
+    }
+
     /// Wait until the seed sends something. Returns the error that ends formation.
     ///
     /// Cancel-safe: callers race it against mesh setup to stop on an `Abort`.

@@ -15,13 +15,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{RwLock, watch};
 
-/// Return type for [`NexarClient::spawn_monitor`]: (failure_tx, failure_rx, monitor_handle).
-type MonitorParts = (
-    Arc<watch::Sender<Vec<Rank>>>,
-    watch::Receiver<Vec<Rank>>,
-    tokio::task::JoinHandle<()>,
-);
-
 /// The main async API for nexar distributed communication.
 ///
 /// Holds peer connections (for sending) and per-peer routers (for receiving).
@@ -77,8 +70,6 @@ pub struct NexarClient {
     pub(super) failure_tx: Arc<watch::Sender<Vec<Rank>>>,
     /// Receiver for failure notifications (application reads here).
     pub(super) failure_rx: watch::Receiver<Vec<Rank>>,
-    /// Heartbeat monitor background task handle.
-    pub(super) _monitor_handle: Option<tokio::task::JoinHandle<()>>,
     /// Routing table for sparse topologies (None for full mesh).
     pub(crate) routing_table: Option<Arc<RoutingTable>>,
     /// Relay delivery channels for messages arriving via intermediate hops.
@@ -200,7 +191,10 @@ impl NexarClient {
             handles.push(handle);
         }
 
-        let (failure_tx, failure_rx, monitor_handle) = Self::spawn_monitor(&config, &peer_arcs);
+        let (failure_tx, failure_rx) = watch::channel(Vec::new());
+        let failure_tx = Arc::new(failure_tx);
+        let watched = peer_arcs.values().cloned().collect();
+        spawn_monitor(&config, watched, &failure_tx, &mesh);
 
         Self {
             rank,
@@ -220,7 +214,6 @@ impl NexarClient {
             config: Arc::new(config),
             failure_tx,
             failure_rx,
-            _monitor_handle: Some(monitor_handle),
             routing_table: None,
             relay_deliveries: None,
             _relay_handles: Vec::new(),
@@ -228,18 +221,18 @@ impl NexarClient {
         }
     }
 
-    /// Spawn the heartbeat monitor and return the failure notification channels.
-    fn spawn_monitor(
-        config: &NexarConfig,
-        peers: &HashMap<Rank, Arc<PeerConnection>>,
-    ) -> MonitorParts {
-        let (failure_tx, failure_rx) = watch::channel(Vec::new());
-        let failure_tx = Arc::new(failure_tx);
-        let monitor =
-            HealthMonitor::with_timeout(config.heartbeat_interval, config.heartbeat_timeout);
-        let monitor_peers: Vec<_> = peers.iter().map(|(r, p)| (*r, Arc::clone(p))).collect();
-        let handle = monitor.start_monitoring(monitor_peers, Arc::clone(&failure_tx));
-        (failure_tx, failure_rx, handle)
+    /// Watch the heartbeats of `ranks`, which joined after the root client was built.
+    pub(super) fn watch_joined(&self, ranks: &[Rank]) {
+        let joined = ranks
+            .iter()
+            .filter_map(|rank| self.peers.get(rank).cloned())
+            .collect();
+        spawn_monitor(&self.config, joined, &self.failure_tx, &self.mesh);
+    }
+
+    /// The device adapter, to share it with another client.
+    pub(crate) fn shared_adapter(&self) -> Arc<dyn DeviceAdapter> {
+        Arc::clone(&self.adapter)
     }
 
     /// Get the next barrier epoch (per-client counter).
@@ -341,4 +334,18 @@ impl NexarClient {
     pub fn is_sparse(&self) -> bool {
         self.routing_table.is_some()
     }
+}
+
+/// Send heartbeats to `peers` and report the ones that fail, by their original rank, until
+/// `mesh` closes.
+fn spawn_monitor(
+    config: &NexarConfig,
+    peers: Vec<Arc<PeerConnection>>,
+    failure_tx: &Arc<watch::Sender<Vec<Rank>>>,
+    mesh: &super::shutdown::MeshOwner,
+) {
+    let monitor = HealthMonitor::with_timeout(config.heartbeat_interval, config.heartbeat_timeout);
+    let peers = peers.into_iter().map(|peer| (peer.rank, peer)).collect();
+    let task = monitor.start_monitoring(peers, Arc::clone(failure_tx));
+    mesh.add_monitor(task.abort_handle());
 }

@@ -1,6 +1,7 @@
 mod cluster_config;
 pub(crate) mod control;
 pub mod elastic;
+mod elastic_join;
 mod health;
 pub mod recovery;
 mod seed;
@@ -13,6 +14,7 @@ pub(crate) mod worker;
 
 pub use cluster_config::{CLUSTER_TOKEN_ENV, ClusterConfig, DEFAULT_JOIN_TIMEOUT};
 pub use elastic::{ElasticBootstrap, ElasticConfig, ElasticEvent, ElasticManager};
+pub use elastic_join::JoiningNode;
 pub use health::HealthMonitor;
 pub use recovery::{RecoveryEvent, RecoveryOrchestrator, RecoveryPolicy};
 pub use seed::{FormClusterResult, PendingJoin, SeedNode};

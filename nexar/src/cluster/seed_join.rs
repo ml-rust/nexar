@@ -287,7 +287,7 @@ async fn handshake(
 }
 
 /// Validate a Hello. Returns the requested rank and the advertised IP.
-fn check_hello(
+pub(super) fn check_hello(
     msg: Result<NexarMessage>,
     token: Option<&[u8]>,
 ) -> std::result::Result<(Option<Rank>, Option<IpAddr>), AbortReason> {

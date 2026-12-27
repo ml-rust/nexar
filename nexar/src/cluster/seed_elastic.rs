@@ -1,51 +1,67 @@
 //! Post-formation join loop for elastic scaling.
 
-use crate::cluster::control::{read_control, tokens_match, write_final};
+use crate::cluster::control::{read_control, send_abort, write_control, write_final};
+use crate::cluster::seed_join::check_hello;
 use crate::cluster::topology::ClusterMap;
 use crate::cluster::{PendingJoin, SeedNode};
 use crate::error::{NexarError, Result};
-use crate::protocol::NexarMessage;
+use crate::protocol::{AbortReason, NexarMessage};
 use crate::transport::tls::ClusterCa;
-use crate::types::PROTOCOL_VERSION;
-use std::sync::Arc;
+use crate::types::Rank;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// What the seed shares with the elastic managers of its process.
+struct Admission {
+    ca: Arc<ClusterCa>,
+    next_rank: Arc<AtomicU32>,
+    max_world_size: u32,
+    pending_joins: Arc<Mutex<Vec<PendingJoin>>>,
+    cluster_map: Arc<Mutex<ClusterMap>>,
+}
 
 impl SeedNode {
     /// Background loop accepting new Hello messages from joining nodes after formation.
     ///
-    /// Assigns new ranks, issues certs, sends Welcome, and pushes `PendingJoin`
-    /// entries for the `ElasticManager` to process at the next checkpoint.
+    /// Assigns new ranks, issues certs, sends Welcome, learns the mesh address of the node,
+    /// and pushes a `PendingJoin` for the `ElasticManager` to process at the next checkpoint.
     pub async fn accept_elastic(
         &self,
         ca: Arc<ClusterCa>,
-        next_rank: Arc<std::sync::atomic::AtomicU32>,
+        next_rank: Arc<AtomicU32>,
         max_world_size: u32,
-        pending_joins: Arc<std::sync::Mutex<Vec<PendingJoin>>>,
-        cluster_map: Arc<std::sync::Mutex<ClusterMap>>,
+        pending_joins: Arc<Mutex<Vec<PendingJoin>>>,
+        cluster_map: Arc<Mutex<ClusterMap>>,
     ) -> Result<()> {
-        let ca_cert_der = ca.cert_der();
-
+        let admission = Admission {
+            ca,
+            next_rank,
+            max_world_size,
+            pending_joins,
+            cluster_map,
+        };
         loop {
             let conn = match self.listener.accept().await {
-                Ok(c) => c,
+                Ok(conn) => conn,
                 Err(e) => {
                     tracing::warn!("elastic accept error: {e}");
                     continue;
                 }
             };
-
             // Joins run one at a time, so a silent connection must not hold up the next.
-            let hello = tokio::time::timeout(self.hello_timeout, async {
+            let opened = tokio::time::timeout(self.hello_timeout, async {
                 let (send, mut recv) = conn
                     .accept_bi()
                     .await
                     .map_err(|e| NexarError::transport_with_source("accept control stream", e))?;
-                let msg = read_control(&mut recv).await?;
-                Ok::<_, NexarError>((send, msg))
+                let hello = read_control(&mut recv).await;
+                Ok::<_, NexarError>((send, recv, hello))
             });
-            let (mut send, msg) = match hello.await {
-                Ok(Ok(hello)) => hello,
+            let (mut send, mut recv, hello) = match opened.await {
+                Ok(Ok(opened)) => opened,
                 Ok(Err(e)) => {
-                    tracing::warn!("elastic join: failed to read hello: {e}");
+                    tracing::warn!("elastic join: dropped a connection: {e}");
                     continue;
                 }
                 Err(_) => {
@@ -54,93 +70,98 @@ impl SeedNode {
                 }
             };
 
-            let listen_addr = match msg {
-                NexarMessage::Hello {
-                    protocol_version,
-                    cluster_token: token,
-                    listen_addr,
-                    ..
-                } => {
-                    if protocol_version != PROTOCOL_VERSION {
-                        tracing::warn!("elastic join: protocol mismatch");
-                        continue;
-                    }
-                    if let Some(expected) = &self.cluster_token
-                        && !tokens_match(&token, expected)
-                    {
-                        tracing::warn!("elastic join: token mismatch");
-                        continue;
-                    }
-                    listen_addr
-                }
-                _ => continue,
-            };
-
-            // Ranks are never reused, so only the map tells how many nodes are present.
-            let present = {
-                let map = cluster_map.lock().unwrap_or_else(|p| p.into_inner());
-                map.num_alive()
-            };
-            if max_world_size > 0 && present >= max_world_size as usize {
-                tracing::warn!("elastic join rejected: max world size {max_world_size} reached");
-                continue;
-            }
-
-            // Use the advertised address if the node sent one, else the observed one.
-            let resolved_addr = if listen_addr.is_empty() {
-                conn.remote_address().to_string()
-            } else {
-                listen_addr
-            };
-            let rank = next_rank.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-            let (node_cert, node_key) = match ca.issue_cert("localhost") {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::warn!("elastic join: cert issue failed: {e}");
+            let advertised = match check_hello(hello, self.token().as_deref()) {
+                Ok((_, advertised)) => advertised,
+                Err(reason) => {
+                    tracing::warn!("elastic join: rejected a hello: {reason:?}");
+                    send_abort(&mut send, reason).await;
                     continue;
                 }
             };
-
-            let peers = {
-                let map = cluster_map.lock().unwrap_or_else(|p| p.into_inner());
-                map.alive_peers()
-            };
-
-            {
-                let mut map = cluster_map.lock().unwrap_or_else(|p| p.into_inner());
-                map.add_peer(rank, resolved_addr.clone());
-            }
-
-            let welcome = NexarMessage::Welcome {
-                rank,
-                world_size: rank + 1, // Temporary; real world size set at checkpoint
-                peers,
-                ca_cert: ca_cert_der.as_ref().to_vec(),
-                node_cert: node_cert.as_ref().to_vec(),
-                node_key: node_key.secret_der().to_vec(),
-                observed_addr: conn.remote_address().ip().to_string(),
-            };
-
-            // The connection closes after this, which would discard an undelivered message.
-            if let Err(e) = write_final(&mut send, &welcome).await {
-                tracing::warn!("elastic join: send welcome failed: {e}");
-                let mut map = cluster_map.lock().unwrap_or_else(|p| p.into_inner());
-                map.remove_peer(rank);
+            let Some(rank) = admission.reserve(conn.remote_address()) else {
+                let max = admission.max_world_size;
+                tracing::warn!("elastic join rejected: max world size {max} reached");
+                let detail = format!("the cluster already has its {max} nodes (max_world_size)");
+                send_abort(&mut send, AbortReason::Malformed { detail }).await;
                 continue;
-            }
+            };
 
-            let mut joins = pending_joins.lock().unwrap_or_else(|p| p.into_inner());
-            // `ElasticManager::add_nodes` can queue the node first, with its real address.
-            if !joins.iter().any(|join| join.rank == rank) {
-                joins.push(PendingJoin {
-                    rank,
-                    listen_addr: resolved_addr,
-                });
+            let observed = conn.remote_address().ip();
+            let mut names = vec!["localhost".to_string(), observed.to_string()];
+            names.extend(advertised.map(|ip| ip.to_string()));
+            names.sort();
+            names.dedup();
+            let queued = tokio::time::timeout(self.hello_timeout, async {
+                let welcome = admission.welcome(rank, &names, observed.to_string())?;
+                write_control(&mut send, &welcome).await?;
+                match read_control(&mut recv).await? {
+                    NexarMessage::MeshListen { addr, .. } => Ok(addr),
+                    other => Err(NexarError::DecodeFailed(format!(
+                        "expected MeshListen, got {other:?}"
+                    ))),
+                }
+            });
+            let result = queued
+                .await
+                .unwrap_or_else(|_| Err(NexarError::transport("no mesh address in time")));
+            match result {
+                Ok(addr) => {
+                    // The connection closes after this, which would discard an undelivered
+                    // message.
+                    let peers = admission.queue(rank, addr);
+                    let _ = write_final(&mut send, &NexarMessage::PeerTable { peers }).await;
+                    tracing::info!("elastic join: rank {rank} queued for next checkpoint");
+                }
+                Err(e) => {
+                    tracing::warn!("elastic join: rank {rank} did not finish: {e}");
+                    admission.map().remove_peer(rank);
+                }
             }
-            drop(joins);
-
-            tracing::info!("elastic join: rank {rank} queued for next checkpoint");
         }
+    }
+}
+
+impl Admission {
+    fn map(&self) -> MutexGuard<'_, ClusterMap> {
+        self.cluster_map.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The rank of a new node, or `None` when the cluster is full.
+    ///
+    /// Ranks are never reused, so only the map tells how many nodes are present.
+    fn reserve(&self, observed: SocketAddr) -> Option<Rank> {
+        let mut map = self.map();
+        if self.max_world_size > 0 && map.num_alive() >= self.max_world_size as usize {
+            return None;
+        }
+        let rank = self.next_rank.fetch_add(1, Ordering::Relaxed);
+        map.add_peer(rank, observed.to_string());
+        Some(rank)
+    }
+
+    fn welcome(&self, rank: Rank, names: &[String], observed_addr: String) -> Result<NexarMessage> {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (node_cert, node_key) = self.ca.issue_cert_multi(&names)?;
+        Ok(NexarMessage::Welcome {
+            rank,
+            world_size: rank + 1, // Temporary; real world size set at checkpoint
+            peers: Vec::new(),
+            ca_cert: self.ca.cert_der().to_vec(),
+            node_cert: node_cert.to_vec(),
+            node_key: node_key.secret_der().to_vec(),
+            observed_addr,
+        })
+    }
+
+    /// Queue the node for the next checkpoint. Returns the nodes present.
+    fn queue(&self, rank: Rank, listen_addr: String) -> Vec<(Rank, String)> {
+        let peers = {
+            let mut map = self.map();
+            map.add_peer(rank, listen_addr.clone());
+            map.alive_peers()
+        };
+        let mut joins = self.pending_joins.lock().unwrap_or_else(|p| p.into_inner());
+        joins.push(PendingJoin { rank, listen_addr });
+        peers
     }
 }

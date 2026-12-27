@@ -92,9 +92,12 @@ impl HealthMonitor {
                     {
                         tracing::error!(peer_rank = rank, "peer exceeded heartbeat timeout");
                         dead.push(*rank);
-                        dead.sort();
-                        dead.dedup();
-                        let _ = failure_tx.send(dead.clone());
+                        // The monitors of nodes that joined later report to the same list.
+                        failure_tx.send_modify(|failed| {
+                            failed.push(*rank);
+                            failed.sort();
+                            failed.dedup();
+                        });
                     }
                 }
             }

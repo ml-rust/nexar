@@ -17,8 +17,8 @@ pub mod types;
 pub use client::{NexarClient, SyncClient};
 pub use cluster::{
     ClusterConfig, ElasticBootstrap, ElasticConfig, ElasticEvent, ElasticManager,
-    FormClusterResult, RecoveryEvent, RecoveryOrchestrator, RecoveryPolicy, RoutingTable, SeedNode,
-    SpanningTree, TopologyStrategy, WorkerNode,
+    FormClusterResult, JoiningNode, RecoveryEvent, RecoveryOrchestrator, RecoveryPolicy,
+    RoutingTable, SeedNode, SpanningTree, TopologyStrategy, WorkerNode,
 };
 pub use collective::{CollectiveGroup, CollectiveHandle};
 pub use config::NexarConfig;

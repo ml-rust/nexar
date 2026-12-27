@@ -6,7 +6,7 @@
 //! 4. Enter the seed's ready barrier.
 
 use crate::client::NexarClient;
-use crate::client::bootstrap_peer::{MeshPlan, connect_links};
+use crate::client::bootstrap_peer::{Arrivals, MeshPlan, connect_links};
 use crate::client::bootstrap_sidecar::Sidecar;
 use crate::cluster::WorkerNode;
 use crate::cluster::sparse::{TopologyStrategy, build_neighbors, build_routing_table};
@@ -129,7 +129,7 @@ async fn build_client(
     let deadline = worker.deadline();
     let timeout_ms = worker.join_timeout().as_millis() as u64;
     let links = tokio::select! {
-        links = tokio::time::timeout_at(deadline, connect_links(&plan, &listener)) => match links {
+        links = tokio::time::timeout_at(deadline, connect_links(&plan, listener.endpoint(), Arrivals::default())) => match links {
             Ok(Ok(links)) => links,
             Ok(Err(e)) => return Err(local(e)),
             Err(_) => return Err(local(NexarError::JoinTimeout { stage: "peer connections", timeout_ms })),
@@ -172,7 +172,7 @@ async fn build_client(
 
 /// The address peers dial: the advertise IP, else the bind IP, else the IP the
 /// seed observes. The port is the advertise port, else the bound port.
-fn advertised_addr(
+pub(super) fn advertised_addr(
     addrs: &MeshAddrs,
     bound: SocketAddr,
     worker: &WorkerNode,

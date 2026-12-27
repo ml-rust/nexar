@@ -8,10 +8,11 @@ use crate::client::bootstrap_sidecar::Sidecar;
 use crate::cluster::control::{read_control, send_abort, write_control};
 use crate::error::{NexarError, Result};
 use crate::protocol::{AbortReason, NexarMessage};
-use crate::transport::{TcpBulkTransport, TransportListener};
+use crate::transport::TcpBulkTransport;
 use crate::types::Rank;
-use futures::StreamExt;
+use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -41,16 +42,17 @@ pub(super) struct Links {
 /// Connect to every neighbor: QUIC both ways, then sidecars where enabled.
 pub(super) async fn connect_links(
     plan: &MeshPlan<'_>,
-    listener: &TransportListener,
+    endpoint: &quinn::Endpoint,
+    arrivals: Arrivals,
 ) -> Result<Links> {
     let (offer, tls) = plan.sidecar.offer();
     let outbound = futures::future::try_join_all(
         plan.higher
             .iter()
-            .map(|&peer| dial_peer(plan, listener.endpoint(), peer, &offer, tls)),
+            .map(|&peer| dial_peer(plan, endpoint, peer, &offer, tls)),
     );
     let inbound = async {
-        let accepted = accept_peers(plan, listener).await?;
+        let accepted = accept_peers(plan, endpoint, arrivals).await?;
         let dials = accepted.iter().filter_map(|(peer, (_, addr))| {
             addr.map(|addr| async move {
                 let t = plan.sidecar.connect_to(plan.rank, *peer, addr).await?;
@@ -128,19 +130,29 @@ type Accepted = HashMap<Rank, (quinn::Connection, Option<SocketAddr>)>;
 ///
 /// A connection that fails, stalls, or names an unexpected rank is dropped with
 /// a warning. A sidecar config mismatch is an error for both ranks.
-async fn accept_peers(plan: &MeshPlan<'_>, listener: &TransportListener) -> Result<Accepted> {
+async fn accept_peers(
+    plan: &MeshPlan<'_>,
+    endpoint: &quinn::Endpoint,
+    arrivals: Arrivals,
+) -> Result<Accepted> {
     let expected: HashSet<Rank> = plan.lower.iter().copied().collect();
     let mut got: Accepted = HashMap::new();
-    let mut pending = FuturesUnordered::new();
+    let mut pending = arrivals.0;
     while got.len() < expected.len() {
         tokio::select! {
-            incoming = listener.endpoint().accept() => {
+            incoming = endpoint.accept() => {
                 let incoming = incoming.ok_or_else(|| NexarError::transport("mesh endpoint closed"))?;
-                pending.push(read_peer_hello(incoming));
+                pending.push(read_first(incoming).boxed());
             }
             Some(hello) = pending.next() => {
                 let (conn, mut send, rank, addr, tls) = match hello {
-                    Ok(parts) => parts,
+                    Ok((conn, send, NexarMessage::PeerHello { rank, sidecar_addr, sidecar_tls })) => {
+                        (conn, send, rank, sidecar_addr, sidecar_tls)
+                    }
+                    Ok((_, _, other)) => {
+                        tracing::warn!("mesh: dropped an inbound connection: expected PeerHello, got {other:?}");
+                        continue;
+                    }
                     Err(e) => {
                         tracing::warn!("mesh: dropped an inbound connection: {e}");
                         continue;
@@ -152,6 +164,11 @@ async fn accept_peers(plan: &MeshPlan<'_>, listener: &TransportListener) -> Resu
                     continue;
                 }
                 let sidecar = match plan.sidecar.check_offer(plan.rank, rank, &addr, tls) {
+                    // A rank that does not know its own address offers only the port.
+                    Ok(Some(mut addr)) if addr.ip().is_unspecified() => {
+                        addr.set_ip(conn.remote_address().ip());
+                        Some(addr)
+                    }
                     Ok(s) => s,
                     Err(e) => {
                         let reason = AbortReason::PeerFailed { rank: plan.rank, reason: e.to_string() };
@@ -172,10 +189,41 @@ async fn accept_peers(plan: &MeshPlan<'_>, listener: &TransportListener) -> Resu
     Ok(got)
 }
 
-/// Finish mTLS on `incoming` and read the connector's `PeerHello`.
-async fn read_peer_hello(
-    incoming: quinn::Incoming,
-) -> Result<(quinn::Connection, quinn::SendStream, Rank, String, bool)> {
+/// An inbound connection and the first message on it.
+type Arrival = (quinn::Connection, quinn::SendStream, NexarMessage);
+
+/// Inbound connections whose first message is still to come, or not handled yet.
+#[derive(Default)]
+pub(super) struct Arrivals(FuturesUnordered<BoxFuture<'static, Result<Arrival>>>);
+
+impl Arrivals {
+    /// Accept connections until one brings the `ElasticPlan`, and return that message.
+    ///
+    /// Members that dial before the plan arrives stay queued for [`connect_links`].
+    pub(super) async fn plan(&mut self, endpoint: &quinn::Endpoint) -> Result<NexarMessage> {
+        let mut early = Vec::new();
+        let plan = loop {
+            tokio::select! {
+                incoming = endpoint.accept() => {
+                    let incoming = incoming.ok_or_else(|| NexarError::transport("mesh endpoint closed"))?;
+                    self.0.push(read_first(incoming).boxed());
+                }
+                Some(first) = self.0.next() => match first {
+                    Ok((_, _, plan @ NexarMessage::ElasticPlan { .. })) => break plan,
+                    Ok(other) => early.push(other),
+                    Err(e) => tracing::warn!("elastic join: dropped an inbound connection: {e}"),
+                },
+            }
+        };
+        for arrival in early {
+            self.0.push(futures::future::ready(Ok(arrival)).boxed());
+        }
+        Ok(plan)
+    }
+}
+
+/// Finish mTLS on `incoming` and read the connector's first message.
+async fn read_first(incoming: quinn::Incoming) -> Result<Arrival> {
     tokio::time::timeout(PEER_HELLO_TIMEOUT, async {
         let conn = incoming
             .await
@@ -184,17 +232,9 @@ async fn read_peer_hello(
             .accept_bi()
             .await
             .map_err(|e| NexarError::transport_with_source("accept handshake stream", e))?;
-        match read_control(&mut recv).await? {
-            NexarMessage::PeerHello {
-                rank,
-                sidecar_addr,
-                sidecar_tls,
-            } => Ok((conn, send, rank, sidecar_addr, sidecar_tls)),
-            other => Err(NexarError::DecodeFailed(format!(
-                "expected PeerHello, got {other:?}"
-            ))),
-        }
+        let first = read_control(&mut recv).await?;
+        Ok((conn, send, first))
     })
     .await
-    .map_err(|_| NexarError::transport("no PeerHello in time"))?
+    .map_err(|_| NexarError::transport("no first message in time"))?
 }

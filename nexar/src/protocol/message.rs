@@ -133,6 +133,17 @@ pub enum NexarMessage {
         new_world_size: u32,
     },
 
+    /// Rank 0 to a joining node: the communicator that it becomes part of.
+    ElasticPlan {
+        /// The epoch of the next elastic checkpoint.
+        epoch: u64,
+        comm_id: u64,
+        /// Seed-assigned rank of every node, in the order of the new ranks.
+        ranks: Vec<Rank>,
+        /// Seed-assigned rank and mesh address of every joining node.
+        joining: Vec<(Rank, String)>,
+    },
+
     /// Relay message for sparse topologies: forwarded through intermediate hops.
     ///
     /// `tag == 0` means the payload is a serialized `NexarMessage` (control).
@@ -268,6 +279,12 @@ mod tests {
                 epoch: 5,
                 joining: vec![(4, "127.0.0.1:9000".into())],
                 leaving: vec![2],
+            },
+            NexarMessage::ElasticPlan {
+                epoch: 2,
+                comm_id: 77,
+                ranks: vec![0, 2, 5],
+                joining: vec![(5, "10.0.0.5:9000".into())],
             },
             NexarMessage::ElasticCheckpointAck {
                 epoch: 5,
