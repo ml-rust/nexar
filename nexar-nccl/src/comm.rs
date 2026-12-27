@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
-use cudarc::driver::CudaStream;
 use nexar::NexarClient;
 use nexar::types::{DataType, Rank, ReduceOp};
 
-use crate::error::Result;
-use crate::group::NcclGroup;
+use crate::error::{NcclCommError, Result};
+use crate::group::{NcclGroup, run_blocking};
 use crate::topology::NodeTopology;
 
 /// Hierarchical communicator combining NCCL intra-node with nexar inter-node.
@@ -15,6 +14,11 @@ use crate::topology::NodeTopology;
 /// - NCCL for same-node GPU-GPU (NVLink/PCIe speed)
 /// - nexar for cross-node (QUIC/RDMA)
 ///
+/// # Cancellation
+///
+/// Dropping the future of a collective does not stop work that is already on
+/// the GPU. Keep the buffers until every rank is done.
+///
 /// # Shutdown
 ///
 /// [`NexarClient::shutdown`] needs sole ownership of the client. Drop this
@@ -23,32 +27,27 @@ use crate::topology::NodeTopology;
 pub struct HierarchicalComm {
     /// The full nexar client (all ranks).
     nexar: Arc<NexarClient>,
-    /// Sub-communicator for inter-node leads only. `None` on non-lead ranks
-    /// and on single-node clusters.
-    inter_node: Option<NexarClient>,
+    /// The ranks of this local index, one per node with that many GPUs, by
+    /// node index. `None` on single-node clusters.
+    rail: Option<NexarClient>,
     /// Intra-node NCCL group.
-    nccl: NcclGroup,
+    nccl: Arc<NcclGroup>,
     /// Topology information.
     topo: NodeTopology,
-    /// Staging stream for D2H/H2D copies in the overlap path.
-    /// Used by lead ranks to overlap NCCL ops with nexar network transfers.
-    staging_stream: Option<Arc<CudaStream>>,
 }
 
 impl HierarchicalComm {
     pub(crate) fn new(
         nexar: Arc<NexarClient>,
-        inter_node: Option<NexarClient>,
+        rail: Option<NexarClient>,
         nccl: NcclGroup,
         topo: NodeTopology,
-        staging_stream: Option<Arc<CudaStream>>,
     ) -> Self {
         Self {
             nexar,
-            inter_node,
-            nccl,
+            rail,
+            nccl: Arc::new(nccl),
             topo,
-            staging_stream,
         }
     }
 
@@ -94,7 +93,21 @@ impl HierarchicalComm {
 
     /// Reference to the inter-node nexar client (only available on lead ranks).
     pub fn inter_node(&self) -> Option<&NexarClient> {
-        self.inter_node.as_ref()
+        self.rail.as_ref().filter(|_| self.is_lead())
+    }
+
+    /// The ranks of this local index on every node, by node index. `None` on
+    /// single-node clusters.
+    pub fn rail(&self) -> Option<&NexarClient> {
+        self.rail.as_ref()
+    }
+
+    /// The node of a global rank, and its local index there.
+    pub(crate) fn locate(&self, rank: Rank) -> Result<(usize, usize)> {
+        self.topo.locate(rank).ok_or(NcclCommError::InvalidRank {
+            rank,
+            world_size: self.world_size(),
+        })
     }
 
     /// Reference to the full nexar client.
@@ -107,9 +120,19 @@ impl HierarchicalComm {
         &self.topo
     }
 
-    /// Reference to the staging stream (for compute-communication overlap).
-    pub fn staging_stream(&self) -> Option<&Arc<CudaStream>> {
-        self.staging_stream.as_ref()
+    /// Queue `work` on the GPU and wait until the stream has finished it.
+    pub(crate) async fn on_gpu<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&NcclGroup) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let nccl = Arc::clone(&self.nccl);
+        run_blocking(move || {
+            let out = work(&nccl);
+            // Also after an error: the GPU may still use the host buffers.
+            nccl.synchronize()?;
+            out
+        })
+        .await
     }
 
     /// Synchronize the CUDA stream.
@@ -179,6 +202,29 @@ impl HierarchicalComm {
         root: Rank,
     ) -> Result<()> {
         unsafe { crate::collective::hierarchical_reduce(self, ptr, count, dtype, op, root).await }
+    }
+
+    /// Hierarchical reduce-scatter: rank `i` receives the `i`-th chunk.
+    /// `send_ptr` holds the whole reduction afterwards.
+    ///
+    /// # Safety
+    /// - `send_ptr`: `count * world_size * dtype.size_in_bytes()` bytes.
+    /// - `recv_ptr`: `count * dtype.size_in_bytes()` bytes.
+    /// - The two must not overlap.
+    pub async unsafe fn reduce_scatter(
+        &self,
+        send_ptr: u64,
+        recv_ptr: u64,
+        count: usize,
+        dtype: DataType,
+        op: ReduceOp,
+    ) -> Result<()> {
+        unsafe {
+            crate::collective::hierarchical_reduce_scatter(
+                self, send_ptr, recv_ptr, count, dtype, op,
+            )
+            .await
+        }
     }
 
     /// Hierarchical barrier.

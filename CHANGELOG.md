@@ -5,6 +5,16 @@
 ### Breaking
 
 - `PROTOCOL_VERSION` is 3, because the messages of the collectives changed. Update every node of a cluster together.
+- `nexar-nccl`: `form_hierarchical_comm` needs a client with a host memory adapter such as `CpuAdapter`, and returns an error for others.
+- `nexar-nccl`: `NodeTopology` has a new public field, `nodes`. Build one with `NodeTopology::from_hostnames`.
+- `nexar-nccl`: `HierarchicalComm::staging_stream` is gone. It returned the NCCL stream.
+- `nexar-nccl`: the buffers of `HierarchicalComm::allgather` must not overlap.
+
+### Added
+
+- `nexar-nccl`: `HierarchicalComm::reduce_scatter`.
+- `nexar-nccl`: `form_hierarchical_comm_on` takes node names of your own, for containers that share a hostname.
+- `nexar-nccl`: `HierarchicalComm::rail` links the ranks of one local index across nodes.
 
 ### Changed
 
@@ -26,6 +36,14 @@
 - `Min` and `Max` skip a NaN at every position of a float buffer. The result depended on the position.
 - `TopKCompressor` sends a NaN first. Before, it could leave the selection in any order.
 - Non-blocking collectives that run at the same time no longer share tags.
+- The TCP bulk sidecar frees a tag's queue once it is empty. It kept one queue for every round of every collective.
+- `nexar-nccl`: an allreduce of 256 KiB or more reduces every GPU's part across nodes. Only the part of each node's first GPU was, so the results of clusters with several nodes and several GPUs per node were wrong.
+- `nexar-nccl`: `broadcast`, `reduce` and `allgather` between nodes copy through host memory. They handed device pointers to code that reads host memory.
+- `nexar-nccl`: collectives work when the ranks of a node are not consecutive, and `allgather` when nodes have different numbers of GPUs.
+- `nexar-nccl`: `form_hierarchical_comm` no longer hangs when it runs on an async worker thread.
+- `nexar-nccl`: `barrier` waits for every rank on a single node too.
+- `nexar-nccl`: an NCCL error names its cause.
+- A `KRegular` topology works with a degree of `2 * world_size` or more. A rank became its own neighbor, or the program panicked.
 - `scan` and `exclusive_scan` give the right result over a sparse topology when relayed messages arrive out of order.
 
 ## [0.2.1] - 2026-11-06

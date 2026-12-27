@@ -9,6 +9,22 @@ use crate::error::{NcclCommError, Result};
 use crate::types::{to_nccl_dtype, to_nccl_op};
 use nexar::types::{DataType, ReduceOp};
 
+/// Run `work` on a thread that may block.
+///
+/// NCCL calls and stream synchronization wait for the other GPUs. On an async
+/// worker thread they would hold up the network tasks those GPUs wait for.
+pub(crate) async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => Err(NcclCommError::Nexar(nexar::NexarError::Cancelled)),
+        },
+    }
+}
+
 /// Wrapper around a raw `ncclComm_t` handle for intra-node NCCL operations.
 ///
 /// Uses cudarc's `result` layer directly (raw pointers) rather than the `safe`
@@ -36,6 +52,7 @@ impl NcclGroup {
         local_world: usize,
         id: Id,
     ) -> Result<Self> {
+        stream.context().bind_to_thread()?;
         let mut comm = MaybeUninit::uninit();
         unsafe {
             nccl::comm_init_rank(
@@ -76,6 +93,7 @@ impl NcclGroup {
         dtype: DataType,
         op: ReduceOp,
     ) -> Result<()> {
+        self.bind()?;
         let p = ptr as *mut c_void;
         unsafe {
             nccl::all_reduce(
@@ -103,6 +121,7 @@ impl NcclGroup {
         dtype: DataType,
         op: ReduceOp,
     ) -> Result<()> {
+        self.bind()?;
         unsafe {
             nccl::all_reduce(
                 send_ptr as *const c_void,
@@ -130,6 +149,7 @@ impl NcclGroup {
         dtype: DataType,
         op: ReduceOp,
     ) -> Result<()> {
+        self.bind()?;
         unsafe {
             nccl::reduce_scatter(
                 send_ptr as *const c_void,
@@ -156,6 +176,7 @@ impl NcclGroup {
         send_count: usize,
         dtype: DataType,
     ) -> Result<()> {
+        self.bind()?;
         unsafe {
             nccl::all_gather(
                 send_ptr as *const c_void,
@@ -180,6 +201,7 @@ impl NcclGroup {
         dtype: DataType,
         root: usize,
     ) -> Result<()> {
+        self.bind()?;
         let p = ptr as *mut c_void;
         unsafe {
             nccl::broadcast(
@@ -208,6 +230,7 @@ impl NcclGroup {
         op: ReduceOp,
         root: usize,
     ) -> Result<()> {
+        self.bind()?;
         let p = ptr as *mut c_void;
         unsafe {
             nccl::reduce(
@@ -224,8 +247,18 @@ impl NcclGroup {
         Ok(())
     }
 
+    /// Make this group's GPU current on the calling thread. A task can move to
+    /// another thread at every `.await`.
+    pub(crate) fn bind(&self) -> Result<()> {
+        self.stream
+            .context()
+            .bind_to_thread()
+            .map_err(NcclCommError::CudaDriver)
+    }
+
     /// Synchronize the CUDA stream (block until all NCCL ops complete).
     pub fn synchronize(&self) -> Result<()> {
+        self.bind()?;
         unsafe {
             cudarc::driver::result::stream::synchronize(self.stream.cu_stream() as _)
                 .map_err(NcclCommError::CudaDriver)?;

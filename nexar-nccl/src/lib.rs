@@ -6,7 +6,7 @@ pub mod group;
 pub mod topology;
 pub mod types;
 
-pub use bootstrap::form_hierarchical_comm;
+pub use bootstrap::{form_hierarchical_comm, form_hierarchical_comm_on};
 pub use comm::HierarchicalComm;
 pub use error::{NcclCommError, Result};
 pub use group::NcclGroup;

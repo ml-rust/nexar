@@ -5,8 +5,8 @@ use cudarc::nccl::safe::Id;
 
 use crate::comm::HierarchicalComm;
 use crate::error::{NcclCommError, Result};
-use crate::group::{NcclGroup, id_from_bytes, id_to_bytes};
-use crate::topology::{NodeTopology, discover_topology};
+use crate::group::{NcclGroup, id_from_bytes, id_to_bytes, run_blocking};
+use crate::topology::{NodeTopology, discover_topology, exchange_node_names};
 use nexar::NexarClient;
 
 /// Form a hierarchical communicator from a nexar client and CUDA stream.
@@ -17,7 +17,10 @@ use nexar::NexarClient;
 /// 1. Discover topology (exchange hostnames via nexar allgather).
 /// 2. Lead rank generates NCCL unique ID, broadcasts to local ranks via nexar.
 /// 3. All local ranks call `ncclCommInitRank` to form the intra-node NCCL group.
-/// 4. Lead ranks split off an inter-node nexar sub-communicator.
+/// 4. Each rank links up with the ranks of its local index on the other nodes.
+///
+/// The client must work on host memory (`nexar::CpuAdapter`). The collectives
+/// take device pointers and copy to the host themselves.
 ///
 /// # Safety
 /// Uses raw pointer operations for the topology discovery and NCCL ID exchange.
@@ -25,52 +28,65 @@ pub async unsafe fn form_hierarchical_comm(
     nexar: Arc<NexarClient>,
     stream: Arc<CudaStream>,
 ) -> Result<HierarchicalComm> {
-    // Step 1: Discover topology.
+    check_adapter(&nexar)?;
     let topo = unsafe { discover_topology(&nexar).await? };
+    form(nexar, stream, topo).await
+}
 
+/// [`form_hierarchical_comm`] with node names of your own in place of the
+/// hostnames: for containers that share a hostname, or one machine that
+/// stands in for several.
+///
+/// # Safety
+/// Uses raw pointer operations for the topology discovery and NCCL ID exchange.
+pub async unsafe fn form_hierarchical_comm_on(
+    nexar: Arc<NexarClient>,
+    stream: Arc<CudaStream>,
+    node_name: &str,
+) -> Result<HierarchicalComm> {
+    check_adapter(&nexar)?;
+    let topo = unsafe { exchange_node_names(&nexar, node_name).await? };
+    form(nexar, stream, topo).await
+}
+
+fn check_adapter(nexar: &NexarClient) -> Result<()> {
+    if nexar.adapter().supports_host_offload() {
+        return Ok(());
+    }
+    Err(NcclCommError::Bootstrap {
+        reason: "the nexar client must use a host memory adapter, such as CpuAdapter".into(),
+    })
+}
+
+async fn form(
+    nexar: Arc<NexarClient>,
+    stream: Arc<CudaStream>,
+    topo: NodeTopology,
+) -> Result<HierarchicalComm> {
     // Step 2: Exchange NCCL unique ID among local ranks.
     // The lead rank generates the ID and broadcasts it.
     let nccl_id = exchange_nccl_id(&nexar, &topo).await?;
 
     // Step 3: Initialize NCCL communicator.
-    let nccl = NcclGroup::init(
-        stream,
-        topo.local_rank_idx,
-        topo.local_world_size(),
-        nccl_id,
-    )?;
+    // It waits for every local rank, and the others may still wait for the id:
+    // on a thread of its own it cannot hold up the task that sends it.
+    let (local_rank, local_world) = (topo.local_rank_idx, topo.local_world_size());
+    let nccl =
+        run_blocking(move || NcclGroup::init(stream, local_rank, local_world, nccl_id)).await?;
 
-    // Step 4: Split nexar communicator for inter-node leads.
-    let inter_node = if topo.num_nodes > 1 {
-        // Color: leads get color 0, non-leads get color 1.
-        // Key: node index for leads (to ensure consistent ordering).
-        let color = if topo.is_lead() { 0u32 } else { 1u32 };
-        let key = topo.node_idx as u32;
+    // Step 4: Link the ranks of each local index across nodes. The rank on a
+    // link is the node index.
+    let rail = if topo.num_nodes > 1 {
         let split = nexar
-            .split(color, key)
+            .split(topo.local_rank_idx as u32, topo.node_idx as u32)
             .await
             .map_err(NcclCommError::Nexar)?;
-        if topo.is_lead() { Some(split) } else { None }
+        Some(split)
     } else {
         None
     };
 
-    // Step 5: Create staging stream for compute-communication overlap on leads.
-    // The event-based approach eliminates redundant synchronize() calls even when
-    // using the same stream, but a separate non-blocking stream enables true overlap.
-    let staging_stream = if topo.is_lead() && topo.num_nodes > 1 {
-        Some(Arc::clone(nccl.stream()))
-    } else {
-        None
-    };
-
-    Ok(HierarchicalComm::new(
-        nexar,
-        inter_node,
-        nccl,
-        topo,
-        staging_stream,
-    ))
+    Ok(HierarchicalComm::new(nexar, rail, nccl, topo))
 }
 
 /// Exchange the NCCL unique ID among ranks on the same node.

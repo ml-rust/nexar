@@ -5,7 +5,7 @@ pub type Result<T> = std::result::Result<T, NcclCommError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NcclCommError {
-    #[error("NCCL error: {0:?}")]
+    #[error("NCCL error: {:?}", .0.0)]
     Nccl(NcclError),
 
     #[error("nexar error: {0}")]
@@ -43,6 +43,13 @@ mod tests {
             reason: "hostname mismatch".into(),
         };
         assert!(e.to_string().contains("hostname mismatch"));
+    }
+
+    #[test]
+    fn an_nccl_error_names_its_cause() {
+        let cause = cudarc::nccl::sys::ncclResult_t::ncclInvalidUsage;
+        let e = NcclCommError::from(NcclError(cause));
+        assert_eq!(e.to_string(), "NCCL error: ncclInvalidUsage");
     }
 
     #[test]

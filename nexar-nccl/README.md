@@ -12,7 +12,9 @@ Each node elects a lead rank. Collectives run in two (or three) phases:
 2. **Inter-node** — nexar reduces across lead ranks (network speed)
 3. **Intra-node** — NCCL broadcasts the result back to local GPUs
 
-Large messages use a reduce-scatter / allgather variant to minimize the data sent over the network.
+Large messages use a reduce-scatter / allgather variant: every GPU exchanges its own part with the GPUs of its local index on the other nodes. This needs the same number of GPUs on every node.
+
+The nexar client must use a host memory adapter such as `CpuAdapter`. The collectives take device pointers and copy through host memory themselves.
 
 ## Collectives
 
@@ -20,7 +22,8 @@ Large messages use a reduce-scatter / allgather variant to minimize the data sen
 - `broadcast` — NCCL intra + nexar inter + NCCL intra
 - `allgather` — NCCL allgather + nexar allgather + NCCL broadcast
 - `reduce` — NCCL reduce to lead + nexar reduce across leads
-- `barrier` — CUDA stream sync + nexar barrier on leads
+- `reduce_scatter` — allreduce, then each rank keeps its own chunk
+- `barrier` — CUDA stream sync + nexar barrier
 
 ## Usage
 

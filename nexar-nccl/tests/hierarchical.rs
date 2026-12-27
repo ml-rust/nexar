@@ -77,6 +77,7 @@ fn test_node_topology_construction() {
         inter_node_leads: vec![0, 4],
         node_idx: 0,
         num_nodes: 2,
+        nodes: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
     };
 
     assert!(topo.is_lead());
@@ -95,6 +96,7 @@ fn test_node_topology_non_lead() {
         inter_node_leads: vec![0, 4],
         node_idx: 1,
         num_nodes: 2,
+        nodes: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
     };
 
     assert!(!topo.is_lead());
@@ -111,6 +113,7 @@ fn test_single_node_topology() {
         inter_node_leads: vec![0],
         node_idx: 0,
         num_nodes: 1,
+        nodes: vec![vec![0, 1]],
     };
 
     assert!(topo.is_single_node());
@@ -139,4 +142,18 @@ fn test_error_types() {
         reason: "failed".into(),
     };
     assert!(e.to_string().contains("failed"));
+}
+
+#[test]
+fn interleaved_ranks_find_their_nodes() {
+    let names: Vec<String> = ["a", "b", "a", "b", "a"].map(String::from).to_vec();
+    let topo = NodeTopology::from_hostnames(3, &names).unwrap();
+    assert_eq!(topo.nodes, [vec![0, 2, 4], vec![1, 3]]);
+    assert_eq!((topo.node_idx, topo.local_rank_idx), (1, 1));
+    assert_eq!((topo.lead_rank, topo.num_nodes), (1, 2));
+    assert_eq!(topo.inter_node_leads, [0, 1]);
+    assert_eq!(topo.locate(4), Some((0, 2)));
+    assert_eq!(topo.locate(5), None);
+    assert!(!topo.is_uniform());
+    assert!(NodeTopology::from_hostnames(5, &names).is_err());
 }

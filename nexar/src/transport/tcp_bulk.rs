@@ -1,26 +1,12 @@
 use crate::config::DEFAULT_MAX_FRAME_BYTES;
 use crate::error::{NexarError, Result};
 use crate::transport::BulkTransport;
+use crate::transport::mailbox::KeyedMailbox;
 use futures::future::BoxFuture;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc};
-
-type TaggedReceiverMap = HashMap<u64, Arc<Mutex<mpsc::Receiver<Vec<u8>>>>>;
-
-/// Shared state between the recv loop and the transport.
-///
-/// When a tagged frame arrives before `recv_bulk_tagged` has been called for
-/// that tag, the data is buffered in `pending`. When a receiver registers,
-/// any pending data is flushed into the new channel.
-struct RecvState {
-    senders: HashMap<u64, mpsc::Sender<Vec<u8>>>,
-    pending: HashMap<u64, Vec<Vec<u8>>>,
-    /// Why the recv loop stopped. `None` while it runs.
-    ended: Option<RecvEnd>,
-}
 
 /// Why the recv loop stopped.
 #[derive(Clone, Copy)]
@@ -56,10 +42,11 @@ pub struct TcpBulkTransport {
     writer: Mutex<Box<dyn AsyncWrite + Unpin + Send>>,
     /// Default (tag=0) receive channel.
     untagged_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
-    /// Shared state with the recv loop (senders + pending buffer).
-    state: Arc<Mutex<RecvState>>,
-    /// Per-tag receivers, each independently lockable so concurrent tags don't block.
-    tagged_rx: Mutex<TaggedReceiverMap>,
+    /// Frames by tag. A tag takes room only while it holds a frame, since
+    /// every round of a collective has a tag of its own.
+    tagged: Arc<KeyedMailbox<u64, Vec<u8>>>,
+    /// Why the recv loop stopped. Empty while it runs.
+    ended: Arc<OnceLock<RecvEnd>>,
     /// Background recv task handle.
     _recv_handle: tokio::task::JoinHandle<()>,
 }
@@ -114,26 +101,29 @@ impl TcpBulkTransport {
         max_frame_bytes: usize,
     ) -> Self {
         let (untagged_tx, untagged_rx) = mpsc::channel(64);
-        let state = Arc::new(Mutex::new(RecvState {
-            senders: HashMap::new(),
-            pending: HashMap::new(),
-            ended: None,
-        }));
+        // Unbounded: a frame nobody receives yet must not hold up the frames
+        // of other tags behind it.
+        let tagged = Arc::new(KeyedMailbox::new(usize::MAX));
+        let ended = Arc::new(OnceLock::new());
 
-        let recv_state = Arc::clone(&state);
-        let recv_handle = tokio::spawn(async move {
-            let end = recv_loop(reader, untagged_tx, &recv_state, max_frame_bytes).await;
-            let mut st = recv_state.lock().await;
-            st.ended = Some(end);
-            // Drop the senders, so receivers wake with the end reason.
-            st.senders.clear();
+        let recv_handle = tokio::spawn({
+            let (tagged, ended) = (Arc::clone(&tagged), Arc::clone(&ended));
+            async move {
+                // Receivers that wake when the channel closes read the reason,
+                // so it is set first.
+                let keep_open = untagged_tx.clone();
+                let end = recv_loop(reader, untagged_tx, &tagged, max_frame_bytes).await;
+                let _ = ended.set(end);
+                drop(keep_open);
+                tagged.close();
+            }
         });
 
         Self {
             writer: Mutex::new(writer),
             untagged_rx: Mutex::new(untagged_rx),
-            state,
-            tagged_rx: Mutex::new(HashMap::new()),
+            tagged,
+            ended,
             _recv_handle: recv_handle,
         }
     }
@@ -160,40 +150,9 @@ impl TcpBulkTransport {
         Ok(())
     }
 
-    /// Get or create a per-tag receiver. Returns an `Arc<Mutex<Receiver>>` that
-    /// can be locked independently of other tags (no shared lock across `.await`).
-    /// The error for a receiver whose channel closed.
-    async fn closed_error(&self) -> NexarError {
-        let ended = self.state.lock().await.ended;
-        ended.unwrap_or(RecvEnd::Closed).error()
-    }
-
-    async fn get_tag_receiver(&self, tag: u64) -> Arc<Mutex<mpsc::Receiver<Vec<u8>>>> {
-        // Hold the map lock for the whole lookup, so two callers for one tag
-        // cannot register two channels.
-        let mut map = self.tagged_rx.lock().await;
-        if let Some(rx) = map.get(&tag) {
-            return Arc::clone(rx);
-        }
-        // Move pending frames and register the sender under one state lock:
-        // the recv loop then delivers later frames after them, in order.
-        let rx = {
-            let mut st = self.state.lock().await;
-            let pending = st.pending.remove(&tag).unwrap_or_default();
-            let (tx, rx) = mpsc::channel(64 + pending.len());
-            for data in pending {
-                // The channel has room for every pending frame.
-                let _ = tx.try_send(data);
-            }
-            // After the recv loop ended, no frame follows: drop the sender.
-            if st.ended.is_none() {
-                st.senders.insert(tag, tx);
-            }
-            rx
-        };
-        let rx_arc = Arc::new(Mutex::new(rx));
-        map.insert(tag, Arc::clone(&rx_arc));
-        rx_arc
+    /// The error for a receiver whose connection ended.
+    fn closed_error(&self) -> NexarError {
+        self.ended.get().unwrap_or(&RecvEnd::Closed).error()
     }
 }
 
@@ -220,7 +179,7 @@ impl BulkTransport for TcpBulkTransport {
             let frame = self.untagged_rx.lock().await.recv().await;
             match frame {
                 Some(data) => Ok(data),
-                None => Err(self.closed_error().await),
+                None => Err(self.closed_error()),
             }
         })
     }
@@ -237,11 +196,10 @@ impl TaggedBulkTransport for TcpBulkTransport {
         _expected_size: usize,
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
-            let rx_arc = self.get_tag_receiver(tag).await;
-            let frame = rx_arc.lock().await.recv().await;
+            let frame = self.tagged.recv(&tag).await;
             match frame {
                 Some(data) => Ok(data),
-                None => Err(self.closed_error().await),
+                None => Err(self.closed_error()),
             }
         })
     }
@@ -268,7 +226,7 @@ async fn read_payload(
 async fn recv_loop(
     mut reader: Box<dyn AsyncRead + Unpin + Send>,
     untagged_tx: mpsc::Sender<Vec<u8>>,
-    state: &Mutex<RecvState>,
+    tagged: &KeyedMailbox<u64, Vec<u8>>,
     max_frame_bytes: usize,
 ) -> RecvEnd {
     let mut tag_buf = [0u8; 8];
@@ -312,23 +270,8 @@ async fn recv_loop(
             if untagged_tx.send(payload).await.is_err() {
                 return RecvEnd::Closed;
             }
-        } else {
-            // Decide between channel and pending buffer under one lock, so a
-            // receiver that registers meanwhile cannot miss this frame. The
-            // channel send runs after the lock is released.
-            let tx = {
-                let mut st = state.lock().await;
-                match st.senders.get(&tag) {
-                    Some(tx) => tx.clone(),
-                    None => {
-                        st.pending.entry(tag).or_default().push(payload);
-                        continue;
-                    }
-                }
-            };
-            if tx.send(payload).await.is_err() {
-                return RecvEnd::Closed;
-            }
+        } else if tagged.send(tag, payload).await.is_err() {
+            return RecvEnd::Closed;
         }
     }
 }
@@ -524,5 +467,19 @@ mod tests {
         tx.shutdown().await.unwrap();
         let err = rx.recv_bulk_tagged(3, 0).await.unwrap_err();
         assert!(matches!(err, NexarError::Transport { .. }), "{err}");
+    }
+
+    /// Every round of a collective has its own tag, so a tag must leave
+    /// nothing behind.
+    #[tokio::test]
+    async fn received_tags_take_no_memory() {
+        let (a, b) = pair(DEFAULT_MAX_FRAME_BYTES).await;
+        for tag in 1..500 {
+            a.send_bulk_tagged(tag, b"x").await.unwrap();
+        }
+        for tag in (1..500).rev() {
+            assert_eq!(b.recv_bulk_tagged(tag, 1).await.unwrap(), b"x");
+        }
+        assert_eq!(b.tagged.keys(), 0);
     }
 }

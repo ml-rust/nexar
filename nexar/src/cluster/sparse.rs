@@ -51,7 +51,8 @@ pub fn build_neighbors(strategy: &TopologyStrategy, rank: Rank, world_size: u32)
     match strategy {
         TopologyStrategy::FullMesh => (0..world_size).filter(|&r| r != rank).collect(),
         TopologyStrategy::KRegular { degree } => {
-            let half = (*degree / 2) as u32;
+            // A small world runs out of ranks before it runs out of degree.
+            let half = (*degree / 2).min(world_size.saturating_sub(1) as usize) as u32;
             let mut neighbors = HashSet::new();
             for d in 1..=half {
                 neighbors.insert((rank + d) % world_size);
@@ -396,5 +397,20 @@ mod tests {
         assert_eq!(ring_distance(0, 3, 8), 3);
         assert_eq!(ring_distance(0, 5, 8), 3); // 8-5=3 < 5
         assert_eq!(ring_distance(7, 0, 8), 1);
+    }
+
+    #[test]
+    fn k_regular_with_more_degree_than_ranks_is_a_full_mesh() {
+        for world in 1..7 {
+            for rank in 0..world {
+                let wide = TopologyStrategy::KRegular { degree: 16 };
+                let mesh = build_neighbors(&TopologyStrategy::FullMesh, rank, world);
+                assert_eq!(
+                    build_neighbors(&wide, rank, world),
+                    mesh,
+                    "{rank} of {world}"
+                );
+            }
+        }
     }
 }

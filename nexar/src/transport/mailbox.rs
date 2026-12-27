@@ -74,6 +74,12 @@ impl<K: Eq + Hash + Clone, V> KeyedMailbox<K, V> {
             .await
     }
 
+    /// Number of keys that hold a message.
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> usize {
+        self.cell.update(|st| st.queues.len())
+    }
+
     /// Refuse new messages and wake every waiter. Queued messages stay
     /// receivable.
     pub(crate) fn close(&self) {

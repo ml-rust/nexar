@@ -19,9 +19,47 @@ pub struct NodeTopology {
     pub node_idx: usize,
     /// Total number of nodes.
     pub num_nodes: usize,
+    /// Global ranks of each node, by node index, each sorted ascending. Ranks
+    /// follow the order of joining, so those of a node need not be adjacent.
+    pub nodes: Vec<Vec<Rank>>,
 }
 
 impl NodeTopology {
+    /// The topology as `rank` sees it, given the node name of every rank.
+    ///
+    /// Nodes are numbered in the order their first rank appears.
+    pub fn from_hostnames(rank: Rank, hostnames: &[String]) -> Result<Self> {
+        let mut by_host: indexmap::IndexMap<&str, Vec<Rank>> = indexmap::IndexMap::new();
+        for (r, host) in hostnames.iter().enumerate() {
+            by_host.entry(host).or_default().push(r as Rank);
+        }
+        let nodes: Vec<Vec<Rank>> = by_host.into_values().collect();
+        let (node_idx, local_rank_idx) =
+            locate(&nodes, rank).ok_or_else(|| NcclCommError::Topology {
+                reason: format!("rank {rank} has no node name"),
+            })?;
+        Ok(Self {
+            hostname: hostnames[rank as usize].clone(),
+            local_ranks: nodes[node_idx].clone(),
+            local_rank_idx,
+            lead_rank: nodes[node_idx][0],
+            inter_node_leads: nodes.iter().map(|ranks| ranks[0]).collect(),
+            node_idx,
+            num_nodes: nodes.len(),
+            nodes,
+        })
+    }
+
+    /// The node of a global rank, and its index among the ranks of that node.
+    pub fn locate(&self, rank: Rank) -> Option<(usize, usize)> {
+        locate(&self.nodes, rank)
+    }
+
+    /// True if every node has as many GPUs.
+    pub fn is_uniform(&self) -> bool {
+        self.nodes.iter().all(|n| n.len() == self.local_ranks.len())
+    }
+
     /// True if this rank is the lead for its node.
     pub fn is_lead(&self) -> bool {
         self.local_ranks[self.local_rank_idx] == self.lead_rank
@@ -38,6 +76,13 @@ impl NodeTopology {
     }
 }
 
+fn locate(nodes: &[Vec<Rank>], rank: Rank) -> Option<(usize, usize)> {
+    nodes
+        .iter()
+        .enumerate()
+        .find_map(|(node, ranks)| Some((node, ranks.iter().position(|&r| r == rank)?)))
+}
+
 /// Max hostname buffer size (256 bytes, null-padded).
 const HOSTNAME_BUF_SIZE: usize = 256;
 
@@ -48,14 +93,22 @@ const HOSTNAME_BUF_SIZE: usize = 256;
 /// # Safety
 /// Uses raw pointer operations for the allgather exchange.
 pub async unsafe fn discover_topology(client: &NexarClient) -> Result<NodeTopology> {
-    let hostname = gethostname::gethostname().to_string_lossy().into_owned();
+    let hostname = gethostname::gethostname();
+    unsafe { exchange_node_names(client, &hostname.to_string_lossy()).await }
+}
 
+/// [`discover_topology`] with `node_name` in place of the hostname.
+///
+/// # Safety
+/// Uses raw pointer operations for the allgather exchange.
+pub(crate) async unsafe fn exchange_node_names(
+    client: &NexarClient,
+    node_name: &str,
+) -> Result<NodeTopology> {
     let world = client.world_size() as usize;
-    let rank = client.rank();
-
     // Pad hostname to fixed-size buffer.
     let mut send_buf = [0u8; HOSTNAME_BUF_SIZE];
-    let hostname_bytes = hostname.as_bytes();
+    let hostname_bytes = node_name.as_bytes();
     let copy_len = hostname_bytes.len().min(HOSTNAME_BUF_SIZE);
     send_buf[..copy_len].copy_from_slice(&hostname_bytes[..copy_len]);
 
@@ -74,74 +127,16 @@ pub async unsafe fn discover_topology(client: &NexarClient) -> Result<NodeTopolo
             .map_err(NcclCommError::Nexar)?;
     }
 
-    // Parse hostnames and group ranks by hostname.
-    let mut rank_hostnames: Vec<(Rank, String)> = Vec::with_capacity(world);
-    for r in 0..world {
-        let off = r * HOSTNAME_BUF_SIZE;
-        let buf = &recv_buf[off..off + HOSTNAME_BUF_SIZE];
-        let end = buf
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(HOSTNAME_BUF_SIZE);
-        let name = String::from_utf8_lossy(&buf[..end]).into_owned();
-        rank_hostnames.push((r as Rank, name));
-    }
-
-    // Collect unique hostnames in order of first appearance.
-    let mut seen_hosts: indexmap::IndexSet<String> = indexmap::IndexSet::new();
-    for (_, name) in &rank_hostnames {
-        seen_hosts.insert(name.clone());
-    }
-
-    // Find which node this rank belongs to.
-    let node_idx = seen_hosts
-        .get_index_of(&hostname)
-        .ok_or_else(|| NcclCommError::Topology {
-            reason: "own hostname not found in gathered data".into(),
-        })?;
-
-    // Gather local ranks (same hostname) and inter-node leads.
-    let mut local_ranks: Vec<Rank> = rank_hostnames
+    let names: Vec<String> = recv_buf
+        .as_chunks::<HOSTNAME_BUF_SIZE>()
+        .0
         .iter()
-        .filter(|(_, h)| h == &hostname)
-        .map(|(r, _)| *r)
-        .collect();
-    local_ranks.sort();
-
-    let local_rank_idx =
-        local_ranks
-            .iter()
-            .position(|&r| r == rank)
-            .ok_or_else(|| NcclCommError::Topology {
-                reason: "own rank not in local_ranks".into(),
-            })?;
-
-    let lead_rank = local_ranks[0];
-
-    // Build inter-node leads: for each unique hostname, the lowest rank.
-    let inter_node_leads: Vec<Rank> = seen_hosts
-        .iter()
-        .map(|host| {
-            rank_hostnames
-                .iter()
-                .filter(|(_, h)| h == host)
-                .map(|(r, _)| *r)
-                .min()
-                .ok_or_else(|| NcclCommError::Topology {
-                    reason: format!("no ranks found for host {host}"),
-                })
+        .map(|name| {
+            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            String::from_utf8_lossy(&name[..end]).into_owned()
         })
-        .collect::<Result<Vec<Rank>>>()?;
-
-    Ok(NodeTopology {
-        hostname,
-        local_ranks,
-        local_rank_idx,
-        lead_rank,
-        inter_node_leads,
-        node_idx,
-        num_nodes: seen_hosts.len(),
-    })
+        .collect();
+    NodeTopology::from_hostnames(client.rank(), &names)
 }
 
 #[cfg(test)]
@@ -158,6 +153,7 @@ mod tests {
             inter_node_leads: vec![0, 4],
             node_idx: 0,
             num_nodes: 2,
+            nodes: Vec::new(),
         };
         assert!(topo.is_lead());
         assert!(!topo.is_single_node());
@@ -174,6 +170,7 @@ mod tests {
             inter_node_leads: vec![0, 4],
             node_idx: 0,
             num_nodes: 2,
+            nodes: Vec::new(),
         };
         assert!(!topo.is_lead());
     }
@@ -188,6 +185,7 @@ mod tests {
             inter_node_leads: vec![0],
             node_idx: 0,
             num_nodes: 1,
+            nodes: Vec::new(),
         };
         assert!(topo.is_single_node());
     }
