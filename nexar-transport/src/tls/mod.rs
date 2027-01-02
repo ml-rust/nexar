@@ -11,7 +11,8 @@ pub use config::{ALPN_NEXAR_H2, ALPN_NEXAR_QUIC, ALPN_NEXAR_TCP, TlsConfig};
 pub use identity::{
     TlsIdentity, current_unix_secs, extract_peer_claims_from_chain,
     extract_peer_claims_from_chain_with_limits, extract_peer_claims_quinn,
-    extract_peer_claims_rustls,
+    extract_peer_claims_quinn_with_limits, extract_peer_claims_rustls,
+    extract_peer_claims_rustls_with_limits,
 };
 pub use policy_resolver::PolicyBoundResolver;
 pub use quic::{

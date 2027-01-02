@@ -98,9 +98,12 @@ impl TlsConfig {
     /// Controls whether session resumption and TLS 1.3 tickets are disabled.
     ///
     /// **Warning:** Setting `false` enables TLS 1.3 session resumption (in-memory cache and
-    /// stateless tickets), which bypasses per-handshake `RevokingClientCertVerifier` and
-    /// `RevokingServerCertVerifier` CRL and `PeerId` checks until cached sessions or tickets
-    /// expire. Keep `true` (the default) whenever immediate revocation is required.
+    /// stateless tickets) and 0-RTT early data (`max_early_data_size = u32::MAX` and
+    /// `enable_early_data = true`). Resumed sessions bypass per-handshake
+    /// `RevokingClientCertVerifier` and `RevokingServerCertVerifier` CRL and `PeerId` checks until
+    /// cached sessions or tickets expire. 0-RTT early data is vulnerable to replay attacks for
+    /// non-idempotent requests. Keep `true` (the default) whenever immediate revocation or replay
+    /// protection is required.
     #[must_use]
     pub const fn with_resumption_disabled(mut self, disabled: bool) -> Self {
         self.disable_resumption = disabled;
@@ -195,6 +198,7 @@ impl TlsConfig {
             config.send_tls13_tickets = 0;
         } else {
             config.session_storage = ServerSessionMemoryCache::new(ISOLATED_SESSION_CACHE_SIZE);
+            config.max_early_data_size = u32::MAX;
         }
         Ok(Arc::new(config))
     }
@@ -227,11 +231,12 @@ impl TlsConfig {
             .with_custom_certificate_verifier(verifier)
             .with_client_cert_resolver(resolver);
         config.alpn_protocols = self.alpn_protocols.clone();
-        config.resumption = if self.disable_resumption {
-            Resumption::disabled()
+        if self.disable_resumption {
+            config.resumption = Resumption::disabled();
         } else {
-            Resumption::in_memory_sessions(ISOLATED_SESSION_CACHE_SIZE)
-        };
+            config.resumption = Resumption::in_memory_sessions(ISOLATED_SESSION_CACHE_SIZE);
+            config.enable_early_data = true;
+        }
         Ok(Arc::new(config))
     }
 

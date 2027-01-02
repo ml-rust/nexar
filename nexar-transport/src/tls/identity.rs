@@ -171,10 +171,35 @@ pub fn extract_peer_claims_rustls<D>(
     purpose: VerificationPurpose<'_>,
     now_unix: i64,
 ) -> Result<PeerClaims> {
+    extract_peer_claims_rustls_with_limits(
+        conn,
+        verifier,
+        revocation,
+        purpose,
+        now_unix,
+        &ResourceLimits::default(),
+    )
+}
+
+/// Extracts verified [`PeerClaims`] from an established `rustls` connection using custom `limits`.
+///
+/// # Errors
+/// Returns [`NexarError::AuthFailed`] if no peer certificate chain is available, or any error
+/// from [`extract_peer_claims_from_chain_with_limits`].
+pub fn extract_peer_claims_rustls_with_limits<D>(
+    conn: &ConnectionCommon<D>,
+    verifier: &PeerIdentityVerifier,
+    revocation: &RevocationHub,
+    purpose: VerificationPurpose<'_>,
+    now_unix: i64,
+    limits: &ResourceLimits,
+) -> Result<PeerClaims> {
     let certs = conn.peer_certificates().ok_or_else(|| {
         NexarError::AuthFailed("no peer certificates available on TLS connection".into())
     })?;
-    extract_peer_claims_from_chain(certs, verifier, revocation, purpose, now_unix)
+    extract_peer_claims_from_chain_with_limits(
+        certs, verifier, revocation, purpose, now_unix, limits,
+    )
 }
 
 /// Extracts verified [`PeerClaims`] from an established `quinn` connection.
@@ -189,13 +214,43 @@ pub fn extract_peer_claims_quinn(
     purpose: VerificationPurpose<'_>,
     now_unix: i64,
 ) -> Result<PeerClaims> {
+    extract_peer_claims_quinn_with_limits(
+        conn,
+        verifier,
+        revocation,
+        purpose,
+        now_unix,
+        &ResourceLimits::default(),
+    )
+}
+
+/// Extracts verified [`PeerClaims`] from an established `quinn` connection using custom `limits`.
+///
+/// # Errors
+/// Returns [`NexarError::AuthFailed`] if no certificate identity is present or has an unexpected
+/// type, or any error from [`extract_peer_claims_from_chain_with_limits`].
+pub fn extract_peer_claims_quinn_with_limits(
+    conn: &quinn::Connection,
+    verifier: &PeerIdentityVerifier,
+    revocation: &RevocationHub,
+    purpose: VerificationPurpose<'_>,
+    now_unix: i64,
+    limits: &ResourceLimits,
+) -> Result<PeerClaims> {
     let identity = conn.peer_identity().ok_or_else(|| {
         NexarError::AuthFailed("no peer identity available on QUIC connection".into())
     })?;
     let certs = identity
         .downcast::<Vec<CertificateDer<'static>>>()
         .map_err(|_| NexarError::AuthFailed("unexpected QUIC peer identity type".into()))?;
-    extract_peer_claims_from_chain(certs.as_slice(), verifier, revocation, purpose, now_unix)
+    extract_peer_claims_from_chain_with_limits(
+        certs.as_slice(),
+        verifier,
+        revocation,
+        purpose,
+        now_unix,
+        limits,
+    )
 }
 
 /// Returns the current system wall-clock timestamp in Unix seconds without panicking.
