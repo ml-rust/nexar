@@ -29,6 +29,9 @@ indexing_slicing = "deny"
 
 [workspace.dependencies]
 nexar = { version = "0.4", path = "nexar" }
+bytes = "1"
+cyphr-core = { version = "0.1", default-features = false }
+cyphr-identity = { version = "0.1", default-features = false }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 thiserror = "2.0"

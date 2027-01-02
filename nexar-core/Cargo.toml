@@ -9,3 +9,9 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+bytes.workspace = true
+cyphr-core = { workspace = true, features = ["std"] }
+cyphr-identity.workspace = true
+thiserror.workspace = true
