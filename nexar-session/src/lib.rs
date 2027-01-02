@@ -12,6 +12,7 @@ pub mod hub;
 pub mod hub_registry;
 pub mod hub_types;
 pub mod lane;
+pub mod relay;
 pub mod resolver;
 pub mod rpc;
 pub mod scheduler;
@@ -48,6 +49,21 @@ pub use hub_types::{
 pub use lane::{
     DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_LANES, LANE_FRAME_MAGIC, LANE_FRAME_VERSION, LaneKey,
     MAX_REORDER_WINDOW, SeqFrame, SeqInbox, SeqSender,
+};
+pub use relay::{
+    ArtifactCache, ArtifactManifest, CacheStats, CachedChunkSource, CachingChunkSink,
+    DEFAULT_ENVELOPE_TIMEOUT, DropReason, E2EE_NONCE_LEN, E2EE_PUBLIC_KEY_LEN, E2eeHeader,
+    ENVELOPE_ID_LEN, EnvelopeId, FLAG_E2EE, GatewayArtifactPuller, GatewayBridge, InflightTracker,
+    KNOWN_FLAGS_MASK, MAX_CONCURRENT_STREAM_READS, MAX_ENVELOPE_PAYLOAD_BYTES,
+    MAX_ENVELOPE_WIRE_BYTES, MAX_TOPIC_BYTES, MAX_TOPIC_SEGMENTS, MAX_VISITED_HOPS,
+    MemoryArtifactCache, MemoryKeyResolver, PeerKeyResolver, RELAY_E2EE_INFO, RELAY_SIGN_DOMAIN,
+    RELAY_SIGNATURE_LEN, RELAY_WIRE_MAGIC, RELAY_WIRE_VERSION, RelayConfig, RelayEnvelope,
+    RelayHeader, RelayIdentity, RelayRouter, RelayStats, RelayTarget, RouteOutcome, SeenCache,
+    SlowConsumerPolicy, SubscriptionId, Topic, TopicFilter, UpstreamFailover, build_cached_bitmap,
+    current_time_ms, open_e2ee_envelope, read_envelope_from_stream,
+    read_envelope_from_stream_timeout, recv_envelope_on_session, seal_e2ee_envelope,
+    seal_e2ee_envelope_with_rng, send_envelope_on_session, send_envelope_on_session_timeout,
+    sign_envelope, verify_envelope,
 };
 pub use resolver::{
     EndpointResolver, ResolvedEndpoint, SrvRecord, StaticEndpointResolver, order_srv_records,

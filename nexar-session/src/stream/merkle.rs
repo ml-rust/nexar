@@ -215,36 +215,7 @@ impl MerkleTree {
     /// Returns source read errors, or [`NexarError::IntegrityMismatch`] if a read chunk
     /// length does not match [`expected_chunk_len`].
     pub async fn build_from_source(source: &mut dyn ChunkSource) -> Result<Self> {
-        let total_bytes = source.total_bytes();
-        let total_chunks = total_chunks_for(total_bytes);
-        let _ = expected_bitmap_len(total_chunks)?;
-        let capacity =
-            usize::try_from(total_chunks).map_err(|_| NexarError::ResourceLimitExceeded {
-                limit: "merkle_chunks",
-                max: usize::MAX as u64,
-                actual: total_chunks,
-            })?;
-        let mut leaves = Vec::new();
-        leaves
-            .try_reserve_exact(capacity)
-            .map_err(|_| NexarError::ResourceLimitExceeded {
-                limit: "merkle_leaves",
-                max: capacity as u64,
-                actual: total_chunks,
-            })?;
-        let mut buf = Vec::with_capacity(VERIFIED_CHUNK_BYTES);
-
-        for chunk_idx in 0..total_chunks {
-            source.read_chunk_into(chunk_idx, &mut buf).await?;
-            let expected = expected_chunk_len(total_bytes, chunk_idx)?;
-            if buf.len() != expected {
-                return Err(NexarError::IntegrityMismatch {
-                    chunk_index: chunk_idx,
-                });
-            }
-            leaves.push(hash_leaf(chunk_idx, &buf));
-        }
-
+        let (total_bytes, leaves) = hash_source_leaves(source).await?;
         Self::from_chunk_hashes(total_bytes, leaves)
     }
 
@@ -304,6 +275,40 @@ impl MerkleTree {
 
         Ok(MerkleProof { steps })
     }
+}
+
+pub(crate) async fn hash_source_leaves(
+    source: &mut dyn ChunkSource,
+) -> Result<(u64, Vec<[u8; 32]>)> {
+    let total_bytes = source.total_bytes();
+    let total_chunks = total_chunks_for(total_bytes);
+    let _ = expected_bitmap_len(total_chunks)?;
+    let capacity =
+        usize::try_from(total_chunks).map_err(|_| NexarError::ResourceLimitExceeded {
+            limit: "merkle_chunks",
+            max: usize::MAX as u64,
+            actual: total_chunks,
+        })?;
+    let mut leaves = Vec::new();
+    leaves
+        .try_reserve_exact(capacity)
+        .map_err(|_| NexarError::ResourceLimitExceeded {
+            limit: "merkle_leaves",
+            max: capacity as u64,
+            actual: total_chunks,
+        })?;
+    let mut buf = Vec::with_capacity(VERIFIED_CHUNK_BYTES);
+    for chunk_idx in 0..total_chunks {
+        source.read_chunk_into(chunk_idx, &mut buf).await?;
+        let expected = expected_chunk_len(total_bytes, chunk_idx)?;
+        if buf.len() != expected {
+            return Err(NexarError::IntegrityMismatch {
+                chunk_index: chunk_idx,
+            });
+        }
+        leaves.push(hash_leaf(chunk_idx, &buf));
+    }
+    Ok((total_bytes, leaves))
 }
 
 /// Checks `chunk_data` and `proof` against `root` and `total_bytes` in constant time.
