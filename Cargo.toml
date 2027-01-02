@@ -30,6 +30,7 @@ indexing_slicing = "deny"
 [workspace.dependencies]
 nexar = { version = "0.4", path = "nexar" }
 nexar-core = { version = "0.4", path = "nexar-core" }
+nexar-session = { version = "0.4", path = "nexar-session" }
 nexar-sim = { version = "0.4", path = "nexar-sim" }
 nexar-transport = { version = "0.4", path = "nexar-transport" }
 arc-swap = "1"

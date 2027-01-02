@@ -7,5 +7,23 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+bytes.workspace = true
+cyphr-core = { workspace = true, features = ["std"] }
+cyphr-identity = { workspace = true, features = ["std", "pki"] }
+cyphr-keys = { workspace = true, features = ["std"] }
+cyphr-pki = { workspace = true, features = ["std"] }
+cyphr-primitives = { workspace = true, features = ["std"] }
+cyphr-tls = { workspace = true, features = ["std"] }
+nexar-core.workspace = true
+nexar-session.workspace = true
+nexar-transport.workspace = true
+rustls-pki-types.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+nexar-sim.workspace = true
+
 [lints]
 workspace = true
