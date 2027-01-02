@@ -25,6 +25,11 @@ Nexar moves to a layered, pure-Rust architecture built on post-quantum hybrid TL
 - The RDMA crate adds pure-Rust Linux InfiniBand device discovery, a typed bulk accelerator adapter, and cluster mesh setup over a communicator.
 - The GPU collective crate adds a hierarchical communicator backed by a pluggable GPU backend, a mock backend for CPU-only testing, and optional dynamic NCCL loading.
 - Testing and measurement now include a deterministic in-memory simulation network, fault-injection and long-running stability tests, release benchmarks for transports, fleet latency, and cluster collectives, and an automated check for pure-Rust dependencies.
+- Unified session protocol dispatching uses bounded per-protocol queues so RPC, verified streaming, active liveness pings, and custom application protocols run concurrently over one session without competing for incoming streams.
+- Active ping-pong session liveness checks now run alongside passive transport checks.
+- Strict RPC completion now requires an explicit completion trailer, treats unexpected end of stream as an incomplete error, and propagates the remaining deadline budget after stream establishment.
+- Session registry cleanup checks session instances so delayed close watchers cannot remove a replacement session that reuses a session identifier.
+- Real-transport loopback benchmarks now measure QUIC and TCP with TLS idle memory, verified streaming, and mixed concurrent RPC plus streaming workloads alongside simulated benchmarks.
 - Two runnable examples demonstrate fleet RPC with verified streaming and a four-rank cluster all-reduce ring.
 
 ### Changed

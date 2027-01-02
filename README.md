@@ -216,21 +216,38 @@ cargo run -p nexar --features cluster --example cluster_allreduce
 
 | Example | Features | What it shows |
 | --- | --- | --- |
-| [fleet_rpc_and_stream](nexar/examples/fleet_rpc_and_stream.rs) | default (`fleet`) | Loopback QUIC hub and client, unary and server-streaming RPC, and BLAKE3-verified file streaming |
+| [fleet_rpc_and_stream](nexar/examples/fleet_rpc_and_stream.rs) | default (`fleet`) | Loopback QUIC hub and client running simultaneous unary and server-streaming RPC, concurrent BLAKE3-verified file streaming, and active ping/pong liveness over one session |
 | [cluster_allreduce](nexar/examples/cluster_allreduce.rs) | `cluster` | Four-rank loopback QUIC ring with seed discovery, sum and average all-reduce, communicator splitting, and coordinated shutdown |
 
 ## Benchmarks
 
-Short loopback release-mode measurements on a single host:
+Short loopback release-mode measurements (`--quick`) on a single host.
+
+### Real Transport (loopback, single host)
 
 | Workload | What was measured | Result |
 | --- | --- | --- |
-| QUIC transport | Median latency for a 64-byte RPC | 50.6 µs |
+| QUIC transport | Median latency for a 64-byte unary RPC | 50.6 µs |
 | Local IPC | Shared-memory bulk throughput | 3.81 GiB/s |
-| Fleet memory | Combined idle memory per connected session (client plus hub) | 59.4 KiB/session |
-| TCP with TLS | 99th-percentile high-priority control latency under bulk saturation | 2.44 ms |
-| Verified streaming | Uncompressed streaming throughput | 1.88 GiB/s |
-| Verified streaming | Streaming throughput with pure-Rust LZ4 compression | 1.58 GiB/s |
+| TCP with TLS | Combined idle memory per session (client + hub, 100 sessions) | 65.1 KiB/session |
+| QUIC transport | Combined idle memory per session (client + hub, 100 sessions) | 441.2 KiB/session |
+| TCP with TLS | High-priority control latency under bulk saturation (99th percentile) | 2.44 ms |
+| Verified streaming (TCP with TLS) | Uncompressed throughput | 596.5 MiB/s |
+| Verified streaming (QUIC) | Uncompressed throughput | 511.5 MiB/s |
+| Verified streaming (TCP with TLS) | Pure-Rust LZ4 throughput | 521.4 MiB/s |
+| Verified streaming (QUIC) | Pure-Rust LZ4 throughput | 506.8 MiB/s |
+| Mixed 4 KiB RPC + streaming (TCP with TLS) | Concurrent RPC latency and streaming throughput | 0.31 ms p50, 0.70 ms p95, 0.86 ms p99 at 452.8 MiB/s |
+| Mixed 4 KiB RPC + streaming (QUIC) | Concurrent RPC latency and streaming throughput | 0.071 ms p50, 10.56 ms p95, 27.20 ms p99 at 410.7 MiB/s |
+
+Idle memory figures are measured sequentially in a single process, so allocator arena reuse applies across runs.
+
+### Simulated (in-memory network simulator)
+
+| Workload | What was measured | Result |
+| --- | --- | --- |
+| Fleet memory | Combined idle memory per session (client + hub) | 59.4 KiB/session |
+| Verified streaming | Uncompressed throughput | 1.88 GiB/s |
+| Verified streaming | Pure-Rust LZ4 throughput | 1.58 GiB/s |
 
 Results vary by CPU, kernel, and network hardware. The cluster collectives benchmark measures a four-rank loopback QUIC ring and can be run with the command below.
 
@@ -249,6 +266,7 @@ Run benchmarks:
 
 ```bash
 cargo bench -p nexar --bench transport_matrix -- --quick
+cargo bench -p nexar --bench fleet_real -- --quick
 cargo bench -p nexar --bench fleet_slo -- --quick
 cargo bench -p nexar --features cluster --bench cluster_collectives -- --quick
 ```

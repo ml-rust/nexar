@@ -46,6 +46,10 @@ name = "fleet_slo"
 harness = false
 
 [[bench]]
+name = "fleet_real"
+harness = false
+
+[[bench]]
 name = "cluster_collectives"
 harness = false
 required-features = ["cluster"]

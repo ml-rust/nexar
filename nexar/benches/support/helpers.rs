@@ -55,6 +55,13 @@ impl BenchArgs {
         }
     }
 
+    /// Session count for the real-transport fleet idle-RSS benchmark (`NEXAR_BENCH_REAL_SESSIONS`).
+    #[must_use]
+    pub fn real_sessions(&self) -> usize {
+        let default = if self.quick { 100 } else { 200 };
+        env_usize("NEXAR_BENCH_REAL_SESSIONS", default).max(1)
+    }
+
     /// Iteration count for unary RPC latency measurements.
     #[must_use]
     pub fn rpc_iters(&self) -> usize {

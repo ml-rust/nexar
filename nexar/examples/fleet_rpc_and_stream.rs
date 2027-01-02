@@ -1,5 +1,6 @@
-//! Runnable loopback fleet example: QUIC `SessionHub` + `SessionClient`,
-//! unary and server-streaming RPC, and BLAKE3 `VerifiedStream` transfer.
+//! Runnable loopback fleet example: QUIC `SessionHub` + active-liveness
+//! `SessionClient` running unary RPC, server-streaming RPC, and two BLAKE3
+//! `VerifiedStream` downloads concurrently over one `SessionDispatcher`.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -14,15 +15,19 @@ use nexar::core::{
     BindAddr, Capabilities, CodecFlags, CompressionFlags, DialTarget, FeatureFlags,
     PROTOCOL_VERSION, PeerAddr, TrafficClass, Transport, TransportKind, TransportProfile,
 };
-use nexar::rpc::{RpcCallOptions, RpcClient, RpcRouter, RpcServer, RpcServerConfig};
+use nexar::rpc::{
+    RpcCallOptions, RpcClient, RpcRouter, RpcServer, RpcServerConfig, RpcStatusError,
+};
 use nexar::session::{
-    ChunkBitmap, CompressionAlg, MerkleTree, SessionClient, SessionClientConfig, SessionConfig,
-    SessionHub, SessionHubConfig, SliceChunkSource, StaticEndpointResolver, StreamConfig,
-    VecChunkSink, VerifiedReceiver, VerifiedSender,
+    ChunkBitmap, CompressionAlg, DispatcherConfig, MerkleTree, Session, SessionClient,
+    SessionClientConfig, SessionConfig, SessionDispatcher, SessionHub, SessionHubConfig,
+    SliceChunkSource, StaticEndpointResolver, StreamConfig, VecChunkSink, VerifiedReceiver,
+    VerifiedSender,
 };
 use nexar::transport::{
     ALPN_NEXAR_QUIC, QuicTransport, RevocationHub, TlsConfig, TlsIdentity, current_unix_secs,
 };
+use tokio::task::JoinSet;
 
 type ExampleResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -30,6 +35,7 @@ const METHOD_ECHO: u32 = 1;
 const METHOD_COUNTDOWN: u32 = 2;
 const TRANSFER_BYTES: usize = 256 * 1024;
 const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+const RPC_ROUNDS: usize = 8;
 
 struct LoopbackTls {
     ca: ClusterCa,
@@ -104,14 +110,65 @@ fn fleet_caps() -> Capabilities {
     }
 }
 
+async fn run_rpc_workload(rpc: RpcClient) -> ExampleResult<(usize, usize)> {
+    let payload = Bytes::from_static(b"hello-nexar-0.4-concurrent");
+    let mut unary_ok = 0usize;
+    let mut stream_ticks = 0usize;
+
+    for _ in 0..RPC_ROUNDS {
+        let reply = rpc
+            .call_unary(METHOD_ECHO, payload.clone(), RpcCallOptions::default())
+            .await?;
+        if reply != payload {
+            return Err("unary echo payload mismatch".into());
+        }
+        unary_ok = unary_ok.saturating_add(1);
+        let mut stream = rpc
+            .call_server_stream(METHOD_COUNTDOWN, Bytes::new(), RpcCallOptions::default())
+            .await?;
+        while let Some(chunk) = stream.recv_bytes().await? {
+            let text = String::from_utf8(chunk.to_vec())?;
+            if !text.starts_with("tick-") {
+                return Err(format!("unexpected countdown tick: {text}").into());
+            }
+            stream_ticks = stream_ticks.saturating_add(1);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok((unary_ok, stream_ticks))
+}
+
+async fn download_verified(
+    session: Arc<Session>,
+    root: nexar::session::ContentRoot,
+    expected: Bytes,
+    stream_cfg: StreamConfig,
+) -> ExampleResult<(u64, u64)> {
+    let total_bytes = expected.len() as u64;
+    let mut bitmap = ChunkBitmap::new(total_bytes)?;
+    let mut sink = VecChunkSink::new(total_bytes)?;
+    let report = VerifiedReceiver::receive_on_session(
+        &session,
+        root,
+        total_bytes,
+        &mut bitmap,
+        &mut sink,
+        &stream_cfg,
+    )
+    .await?;
+    if report.root != root || sink.as_slice() != expected.as_ref() {
+        return Err("verified stream integrity mismatch".into());
+    }
+    Ok((report.raw_bytes_transferred, report.chunks_transferred))
+}
+
 #[tokio::main]
 async fn main() -> ExampleResult<()> {
     let tls = LoopbackTls::new("nexar-fleet-example-ca")?;
     let (server_tls, _server_peer_id) = tls.issue_tls("localhost")?;
     let (client_tls, client_peer_id) = tls.issue_tls("fleet-client.nexar.local")?;
 
-    let server_transport = QuicTransport::new(server_tls);
-    let ep = server_transport
+    let ep = QuicTransport::new(server_tls)
         .bind(
             BindAddr::Socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             TransportProfile::Datacenter,
@@ -135,18 +192,22 @@ async fn main() -> ExampleResult<()> {
             server_name: "localhost".to_owned(),
         },
     ]));
-    let client = SessionClient::start(
-        client_transport,
-        resolver,
-        caps,
-        SessionClientConfig::default(),
-    )?;
+    let client_cfg = SessionClientConfig {
+        session: SessionConfig::fleet(),
+        liveness_interval: Duration::from_millis(75),
+        liveness_timeout: Duration::from_secs(2),
+        ..SessionClientConfig::default()
+    };
+    let client = SessionClient::start_active(client_transport, resolver, caps, client_cfg)?;
 
     let client_session = tokio::time::timeout(EVENT_TIMEOUT, client.wait_connected()).await??;
     let hub_session = wait_for_hub_session(&hub, &client_peer_id).await?;
     println!("session established: peer={client_peer_id}");
 
-    // Register unary echo and server-streaming countdown handlers on the hub session.
+    // Single dispatcher routes RPC, VerifiedStream, and active NXPG pings on one session.
+    let dispatcher =
+        SessionDispatcher::start(Arc::clone(&hub_session), DispatcherConfig::default())?;
+
     let mut router = RpcRouter::new();
     router.register_unary(METHOD_ECHO, |_ctx, req| async move { Ok(req) });
     router.register_server_stream(METHOD_COUNTDOWN, |_ctx, _req, writer| async move {
@@ -154,93 +215,99 @@ async fn main() -> ExampleResult<()> {
             writer
                 .send_bytes(Bytes::from(format!("tick-{n}")))
                 .await
-                .map_err(|e| nexar::rpc::RpcStatusError::internal(e.to_string()))?;
+                .map_err(|e| RpcStatusError::internal(e.to_string()))?;
         }
         Ok(())
     });
     let rpc_handle =
-        RpcServer::new(router, RpcServerConfig::default())?.serve_session(Arc::clone(&hub_session));
-    let rpc = RpcClient::new(Arc::clone(&client_session));
+        RpcServer::new(router, RpcServerConfig::default())?.serve_on_dispatcher(&dispatcher, 64)?;
 
-    // 1. Unary RPC round trip.
-    let payload = Bytes::from_static(b"hello-nexar-0.4");
-    let reply = rpc
-        .call_unary(METHOD_ECHO, payload.clone(), RpcCallOptions::default())
-        .await?;
-    if reply != payload {
-        return Err("unary echo payload mismatch".into());
-    }
-    println!("unary rpc echo ok ({} bytes)", reply.len());
-
-    // 2. Server-streaming RPC.
-    let mut stream = rpc
-        .call_server_stream(METHOD_COUNTDOWN, Bytes::new(), RpcCallOptions::default())
-        .await?;
-    let mut ticks = Vec::new();
-    while let Some(chunk) = stream.recv_bytes().await? {
-        ticks.push(String::from_utf8(chunk.to_vec())?);
-    }
-    println!("server-stream rpc ok: {ticks:?}");
-
-    // Stop the RPC server before VerifiedSender accepts the next bidirectional stream.
-    rpc_handle.shutdown();
-    rpc_handle.wait().await;
-
-    // 3. BLAKE3 Merkle-verified stream transfer from hub session to client session.
-    let data: Vec<u8> = (0..TRANSFER_BYTES).map(|i| (i % 251) as u8).collect();
-    let total_bytes = data.len() as u64;
-    let payload_bytes = Bytes::from(data);
+    let payload_bytes = Bytes::from(
+        (0..TRANSFER_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
     let mut hash_src = SliceChunkSource::new(payload_bytes.clone());
     let tree = Arc::new(MerkleTree::build_from_source(&mut hash_src).await?);
     let root = tree.root();
-
     let stream_cfg = StreamConfig {
         compression: CompressionAlg::None,
         ..StreamConfig::default()
     };
-    let hub_stream_session = Arc::clone(&hub_session);
-    let tree_clone = Arc::clone(&tree);
-    let send_data = payload_bytes.clone();
-    let sender_task = tokio::spawn(async move {
-        let mut src = SliceChunkSource::new(send_data);
-        VerifiedSender::serve_on_session(&hub_stream_session, &tree_clone, &mut src, &stream_cfg)
-            .await
+
+    let mut stream_rx = VerifiedSender::serve_on_dispatcher(&dispatcher, 8)?;
+    let comp_mask = hub_session.negotiated().compression_mask;
+    let responder_tree = Arc::clone(&tree);
+    let responder_data = payload_bytes.clone();
+    let responder_task = tokio::spawn(async move {
+        let mut transfers = JoinSet::new();
+        while let Some(incoming) = stream_rx.recv().await {
+            let (t, data) = (Arc::clone(&responder_tree), responder_data.clone());
+            transfers.spawn(async move {
+                let mut src = SliceChunkSource::new(data);
+                VerifiedSender::serve_transfer(
+                    incoming.stream,
+                    &t,
+                    &mut src,
+                    comp_mask,
+                    &stream_cfg,
+                )
+                .await
+            });
+        }
+        let mut served = 0usize;
+        while let Some(res) = transfers.join_next().await {
+            let report = res??;
+            if report.root != responder_tree.root() {
+                return Err::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    "sender transfer root mismatch".into(),
+                );
+            }
+            served = served.saturating_add(1);
+        }
+        Ok(served)
     });
 
-    let mut bitmap = ChunkBitmap::new(total_bytes)?;
-    let mut sink = VecChunkSink::new(total_bytes)?;
-    let recv_report = VerifiedReceiver::receive_on_session(
-        &client_session,
-        root,
-        total_bytes,
-        &mut bitmap,
-        &mut sink,
-        &stream_cfg,
-    )
-    .await?;
-    let send_report = sender_task.await??;
+    // Run continuous RPCs and two VerifiedStream downloads simultaneously on the same session.
+    let rpc = RpcClient::new(Arc::clone(&client_session));
+    let (rpc_res, dl_a, dl_b) = tokio::join!(
+        run_rpc_workload(rpc),
+        download_verified(
+            Arc::clone(&client_session),
+            root,
+            payload_bytes.clone(),
+            stream_cfg
+        ),
+        download_verified(Arc::clone(&client_session), root, payload_bytes, stream_cfg),
+    );
+    let (unary_ok, stream_ticks) = rpc_res?;
+    let (bytes_a, chunks_a) = dl_a?;
+    let (bytes_b, chunks_b) = dl_b?;
+    let stats = dispatcher.stats();
 
-    if send_report.root != root
-        || recv_report.root != root
-        || sink.as_slice() != payload_bytes.as_ref()
-    {
-        return Err("verified stream integrity mismatch".into());
-    }
     println!(
-        "verified stream ok: {} bytes, {} chunks",
-        recv_report.raw_bytes_transferred, recv_report.chunks_transferred
+        "concurrent rpc ok: unary={unary_ok}, server_stream_ticks={stream_ticks}\n\
+         verified streams ok: a=({bytes_a} B, {chunks_a} chunks), b=({bytes_b} B, {chunks_b} chunks)\n\
+         dispatcher stats: routed={}, pings_answered={}, unknown={}, queue_full={}, peek_failed={}",
+        stats.routed,
+        stats.pings_answered,
+        stats.unknown_protocol,
+        stats.queue_full,
+        stats.peek_failed
     );
 
+    dispatcher.shutdown();
+    let served = responder_task.await??;
+    println!("stream responder served {served} transfers");
+    rpc_handle.shutdown();
+    rpc_handle.wait().await;
     client.shutdown_wait().await;
     hub.drain(Duration::from_secs(2)).await;
     println!("clean shutdown complete");
     Ok(())
 }
 
-async fn wait_for_hub_session(
-    hub: &SessionHub,
-    peer_id: &PeerId,
-) -> ExampleResult<Arc<nexar::session::Session>> {
+async fn wait_for_hub_session(hub: &SessionHub, peer_id: &PeerId) -> ExampleResult<Arc<Session>> {
     let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
     loop {
         if let Some(session) = hub.primary_session(peer_id) {
