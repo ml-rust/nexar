@@ -1292,6 +1292,7 @@ dependencies = [
  "cyphr-quic",
  "cyphr-tls",
  "nexar-core",
+ "nexar-sim",
  "quinn",
  "quinn-proto",
  "rustls",
