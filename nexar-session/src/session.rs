@@ -382,6 +382,11 @@ impl Session {
             .terminate_explicit(NexarError::Closed, Some((code, reason)));
     }
 
+    /// Closes all attached connections and wakes waiters with an explicit terminal error.
+    pub(crate) fn close_with_error(&self, err: NexarError, code: u32, reason: &str) {
+        self.shared.terminate_explicit(err, Some((code, reason)));
+    }
+
     /// Waits until the session terminates and returns its terminal error.
     pub async fn closed(&self) -> NexarError {
         let mut rx = self.shared.close_rx.clone();
@@ -449,6 +454,17 @@ impl Session {
             },
         };
         conn.ok_or_else(|| self.shared.terminal_error())
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("session_id", &self.session_id)
+            .field("peer_id", &self.peer_claims.peer_id)
+            .field("mode", &self.mode)
+            .field("closed", &self.shared.is_closed())
+            .finish()
     }
 }
 

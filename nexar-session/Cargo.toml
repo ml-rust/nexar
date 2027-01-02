@@ -11,6 +11,7 @@ repository.workspace = true
 bytes.workspace = true
 cyphr-core = { workspace = true, features = ["std"] }
 nexar-core.workspace = true
+nexar-transport.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
@@ -20,7 +21,6 @@ cyphr-keys = { workspace = true, features = ["std"] }
 cyphr-pki = { workspace = true, features = ["std"] }
 cyphr-tls = { workspace = true, features = ["std"] }
 nexar-sim.workspace = true
-nexar-transport.workspace = true
 
 [lints]
 workspace = true

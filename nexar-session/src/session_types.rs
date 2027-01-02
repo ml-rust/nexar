@@ -56,6 +56,38 @@ impl Default for SessionConfig {
 }
 
 impl SessionConfig {
+    /// Preset tuned for high-density fleet hubs with bounded per-session memory.
+    #[must_use]
+    pub fn fleet() -> Self {
+        Self {
+            mode: SessionMode::Single,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            scheduler: SchedulerConfig {
+                max_inflight_bytes: 2 * 1024 * 1024,
+                ..SchedulerConfig::default()
+            },
+            bi_accept_capacity: 16,
+            uni_accept_capacity: 16,
+            datagram_accept_capacity: 16,
+        }
+    }
+
+    /// Preset tuned for memory-constrained edge nodes.
+    #[must_use]
+    pub fn edge() -> Self {
+        Self {
+            mode: SessionMode::Single,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            scheduler: SchedulerConfig {
+                max_inflight_bytes: 512 * 1024,
+                ..SchedulerConfig::default()
+            },
+            bi_accept_capacity: 8,
+            uni_accept_capacity: 8,
+            datagram_accept_capacity: 8,
+        }
+    }
+
     /// Checks all session configuration invariants.
     ///
     /// # Errors
