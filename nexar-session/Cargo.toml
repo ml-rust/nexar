@@ -8,18 +8,23 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["codec-json", "codec-postcard", "codec-rkyv"]
+default = ["codec-json", "codec-postcard", "codec-rkyv", "compress-lz4", "compress-zstd"]
 codec-json = ["dep:serde", "dep:serde_json"]
 codec-postcard = ["dep:serde", "dep:postcard"]
 codec-rkyv = ["dep:rkyv"]
+compress-lz4 = ["dep:lz4_flex"]
+compress-zstd = ["dep:ruzstd"]
 
 [dependencies]
 bytes.workspace = true
 cyphr-core = { workspace = true, features = ["std"] }
+cyphr-primitives = { workspace = true, features = ["std", "blake3"] }
+lz4_flex = { workspace = true, optional = true }
 nexar-core.workspace = true
 nexar-transport.workspace = true
 postcard = { workspace = true, optional = true }
 rkyv = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio.workspace = true

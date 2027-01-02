@@ -17,6 +17,7 @@ pub mod rpc;
 pub mod scheduler;
 pub mod session;
 mod session_forward;
+pub mod stream;
 
 pub use admission::{
     AdmissionConfig, AdmissionController, IpRateKey, PerPeerLimitPolicy, RateLimitConfig,
@@ -62,4 +63,12 @@ pub use scheduler::{
 pub use session::{
     DEFAULT_ACCEPT_CAPACITY, DEFAULT_HANDSHAKE_TIMEOUT, IncomingBi, IncomingDatagram, IncomingUni,
     Session, SessionConfig, SessionMode, SessionStats,
+};
+pub use stream::{
+    ChunkBitmap, ChunkFrame, ChunkSink, ChunkSource, CompressionAlg, ContentRoot, CountingSink,
+    FileChunkSink, FileChunkSource, GeneratorChunkSource, MAX_ABORT_REASON_BYTES, MAX_BITMAP_BYTES,
+    MAX_PROOF_STEPS, MAX_WIRE_CHUNK_BYTES, MerkleProof, MerkleTree, ProofSide, ProofStep,
+    RatePacer, STREAM_MAGIC, STREAM_PREFIX_LEN, STREAM_WIRE_VERSION, SliceChunkSource, StreamAbort,
+    StreamAccept, StreamConfig, StreamFrame, StreamResumeRequest, TransferReport,
+    VERIFIED_CHUNK_BYTES, VecChunkSink, VerifiedReceiver, VerifiedSender,
 };
