@@ -3,14 +3,18 @@
 #![forbid(unsafe_code)]
 
 pub mod memory;
+pub mod mux;
 pub mod quic;
+pub mod tcp;
 pub mod tls;
 
 pub use memory::{
     BudgetGuard, BufferPool, ByteBudget, PoolBuilder, PoolProfile, PooledBuf, PooledStats,
     ScopedBudget, ScopedBudgetGuard, TierConfig,
 };
+pub use mux::MuxConnection;
 pub use quic::{QuicConnection, QuicEndpoint, QuicTransport};
+pub use tcp::{TcpTlsEndpoint, TcpTlsTransport};
 pub use tls::{
     ALPN_NEXAR_H2, ALPN_NEXAR_QUIC, ALPN_NEXAR_TCP, PolicyBoundResolver, RevocationHub,
     RevocationNotice, RevokingClientCertVerifier, RevokingServerCertVerifier, TlsConfig,
