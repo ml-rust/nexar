@@ -118,10 +118,10 @@ impl TransportTuning {
                     .into(),
             ));
         }
-        if self.preopened_stream_pool > self.max_bi_streams {
+        if self.preopened_stream_pool > self.max_uni_streams {
             return Err(NexarError::InvalidConfig(format!(
-                "preopened_stream_pool ({}) exceeds max_bi_streams ({})",
-                self.preopened_stream_pool, self.max_bi_streams
+                "preopened_stream_pool ({}) exceeds max_uni_streams ({})",
+                self.preopened_stream_pool, self.max_uni_streams
             )));
         }
         if self.idle_timeout.is_zero() {
@@ -273,7 +273,7 @@ mod tests {
         assert!(t.validate().is_err());
 
         let mut t = TransportProfile::Wan.tuning();
-        t.preopened_stream_pool = t.max_bi_streams + 1;
+        t.preopened_stream_pool = t.max_uni_streams + 1;
         assert!(t.validate().is_err());
 
         let mut t = TransportProfile::Wan.tuning();
