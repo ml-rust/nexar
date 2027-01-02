@@ -56,9 +56,9 @@ impl std::fmt::Debug for AutoTransport {
 impl AutoTransport {
     /// Creates an [`AutoTransport`] racing [`QuicTransport`] then [`TcpTlsTransport`].
     ///
-    /// Preserves `tls` so [`Self::with_http_proxy`] can append an HTTP/2 fallback configured with
-    /// [`ALPN_NEXAR_H2`]. Under the `ipc` feature, initializes a default [`IpcTransport`] for
-    /// `Unix` targets.
+    /// Preserves `tls` so `with_http_proxy` (under the `http-tunnel` feature) can append an HTTP/2
+    /// fallback configured with `ALPN_NEXAR_H2`. Under the `ipc` feature, initializes a default
+    /// `IpcTransport` for `Unix` targets.
     ///
     /// # Errors
     ///
