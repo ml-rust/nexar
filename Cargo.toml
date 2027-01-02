@@ -9,6 +9,7 @@ members = [
     "nexar",
     "nexar-sim",
 ]
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]

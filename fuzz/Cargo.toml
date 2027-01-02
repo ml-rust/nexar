@@ -1,0 +1,60 @@
+[package]
+name = "nexar-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bytes = "1"
+libfuzzer-sys = "0.4"
+nexar-cluster = { path = "../nexar-cluster" }
+nexar-core = { path = "../nexar-core" }
+nexar-rdma = { path = "../nexar-rdma" }
+nexar-session = { path = "../nexar-session" }
+nexar-transport = { path = "../nexar-transport" }
+tokio = { version = "1", features = ["rt", "io-util"] }
+
+[[bin]]
+name = "fuzz_capabilities"
+path = "fuzz_targets/fuzz_capabilities.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mux_frame"
+path = "fuzz_targets/fuzz_mux_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rpc_wire"
+path = "fuzz_targets/fuzz_rpc_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_verified_stream"
+path = "fuzz_targets/fuzz_verified_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_relay_envelope"
+path = "fuzz_targets/fuzz_relay_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cluster_wire"
+path = "fuzz_targets/fuzz_cluster_wire.rs"
+test = false
+doc = false
+bench = false
