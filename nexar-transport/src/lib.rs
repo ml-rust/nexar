@@ -2,11 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "http-tunnel")]
+pub mod h2;
 pub mod memory;
 pub mod mux;
 pub mod quic;
 pub mod tcp;
 pub mod tls;
+
+#[cfg(feature = "http-tunnel")]
+pub use h2::{Http2TunnelEndpoint, Http2TunnelTransport, HttpProxyConfig, ProxyAuth};
 
 pub use memory::{
     BudgetGuard, BufferPool, ByteBudget, PoolBuilder, PoolProfile, PooledBuf, PooledStats,

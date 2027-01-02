@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+http-tunnel = ["dep:h2", "dep:http"]
+
 [dependencies]
 arc-swap.workspace = true
 bytes.workspace = true
@@ -17,6 +21,8 @@ cyphr-keys = { workspace = true, features = ["std"] }
 cyphr-pki = { workspace = true, features = ["std"] }
 cyphr-quic = { workspace = true, features = ["runtime-tokio"] }
 cyphr-tls = { workspace = true, features = ["std"] }
+h2 = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
 nexar-core.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
