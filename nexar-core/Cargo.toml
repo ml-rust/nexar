@@ -13,5 +13,5 @@ workspace = true
 [dependencies]
 bytes.workspace = true
 cyphr-core = { workspace = true, features = ["std"] }
-cyphr-identity.workspace = true
+cyphr-identity = { workspace = true, features = ["std", "pki"] }
 thiserror.workspace = true
