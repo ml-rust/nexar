@@ -13,7 +13,7 @@ use nexar_core::{
 use rustls_pki_types::ServerName;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 
@@ -24,6 +24,16 @@ use crate::tls::{
 
 const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 const ACCEPT_QUEUE_CAPACITY: usize = 64;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+fn is_fatal_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+    )
+}
 
 /// Default timeout applied to incoming and outgoing TLS handshakes.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -304,22 +314,29 @@ fn spawn_accept_driver(
     tx: mpsc::Sender<Result<Arc<MuxConnection>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let mut handshakes = JoinSet::new();
         loop {
             tokio::select! {
-                incoming = listener.accept() => {
-                    let Ok((tcp, remote_addr)) = incoming else {
-                        break;
-                    };
-                    let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-                        break;
+                () = tx.closed() => break,
+                incoming = listener.accept(), if handshakes.len() < MAX_CONCURRENT_HANDSHAKES => {
+                    let (tcp, remote_addr) = match incoming {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            if is_fatal_accept_error(&err) || tx.is_closed() {
+                                break;
+                            }
+                            tracing::warn!(error = %err, "transient TCP accept error; backing off");
+                            tokio::select! {
+                                () = tx.closed() => break,
+                                () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                            }
+                            continue;
+                        }
                     };
                     let acceptor = acceptor.clone();
                     let tls = tls.clone();
                     let tx = tx.clone();
                     handshakes.spawn(async move {
-                        let _permit = permit;
                         let res = accept_one(
                             tcp,
                             remote_addr,
@@ -330,7 +347,11 @@ fn spawn_accept_driver(
                             handshake_timeout,
                         )
                         .await;
-                        let _ = tx.send(res).await;
+                        if res.is_ok() {
+                            let _ = tx.send(res).await;
+                        } else {
+                            let _ = tx.try_send(res);
+                        }
                     });
                 }
                 _ = handshakes.join_next(), if !handshakes.is_empty() => {}

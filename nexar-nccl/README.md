@@ -36,10 +36,10 @@ use nexar_nccl::{GpuCollectiveBackend, HierarchicalComm, form_hierarchical_comm}
 
 async fn setup_hierarchical(
     comm: Arc<Communicator>,
-    backend: Arc<dyn GpuCollectiveBackend>,
     node_name: &str,
+    backend: Arc<dyn GpuCollectiveBackend>,
 ) -> nexar_core::Result<HierarchicalComm> {
-    form_hierarchical_comm(comm, backend, node_name).await
+    form_hierarchical_comm(comm, node_name, backend).await
 }
 ```
 

@@ -23,7 +23,7 @@ pub const MAX_MUX_GOAWAY_REASON_BYTES: usize = 1024;
 pub const MAX_MUX_GOAWAY_BYTES: usize = 4 + MAX_MUX_GOAWAY_REASON_BYTES;
 
 const READ_SCRATCH_BYTES: usize = 16 * 1024;
-const MAX_DIRECT_ALLOC_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_DIRECT_ALLOC_BYTES: usize = 64 * 1024;
 
 /// Multiplexer frame kind encoded as a single byte in [`FrameHeader`].
 #[repr(u8)]

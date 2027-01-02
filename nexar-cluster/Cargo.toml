@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../README.md"
+keywords = ["distributed", "cluster", "collective", "topology", "networking"]
+categories = ["network-programming", "asynchronous"]
 
 [dependencies]
 bytes.workspace = true

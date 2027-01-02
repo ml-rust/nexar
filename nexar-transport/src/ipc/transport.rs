@@ -4,6 +4,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use nexar_core::{
     BindAddr, BoxFuture, Connection, DialTarget, Endpoint, NexarError, PeerAddr, Result, Transport,
@@ -18,6 +19,16 @@ use crate::mux::MuxConnection;
 
 const ACCEPT_QUEUE_CAPACITY: usize = 64;
 const DEFAULT_SOCKET_MODE: u32 = 0o600;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+fn is_fatal_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+    )
+}
 
 /// Local Unix domain socket IPC transport using OS `SO_PEERCRED` auth and [`MuxConnection`].
 ///
@@ -322,8 +333,23 @@ fn spawn_accept_driver(
     tokio::spawn(async move {
         let local_uid = rustix::process::geteuid().as_raw();
         loop {
-            let Ok((stream, remote_addr)) = listener.accept().await else {
-                break;
+            let incoming = tokio::select! {
+                () = tx.closed() => break,
+                incoming = listener.accept() => incoming,
+            };
+            let (stream, remote_addr) = match incoming {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if is_fatal_accept_error(&err) || tx.is_closed() {
+                        break;
+                    }
+                    tracing::warn!(error = %err, "transient IPC accept error; backing off");
+                    tokio::select! {
+                        () = tx.closed() => break,
+                        () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                    }
+                    continue;
+                }
             };
             let res = accept_one(
                 stream,
@@ -333,8 +359,12 @@ fn spawn_accept_driver(
                 local_uid,
                 &tuning,
             );
-            if tx.send(res).await.is_err() {
-                break;
+            if res.is_ok() {
+                if tx.send(res).await.is_err() {
+                    break;
+                }
+            } else {
+                let _ = tx.try_send(res);
             }
         }
     })

@@ -23,12 +23,16 @@ use std::sync::Arc;
 use nexar_cluster::Communicator;
 use nexar_rdma::{RdmaDevice, RdmaMeshConfig, establish_rdma_mesh};
 
-async fn setup_rdma(
+async fn setup_rdma<D: RdmaDevice + 'static>(
     comm: &Communicator,
-    device: Arc<dyn RdmaDevice>,
-) -> nexar_core::Result<()> {
-    let _accels = establish_rdma_mesh(comm, device, RdmaMeshConfig::default()).await?;
-    Ok(())
+    device: Arc<D>,
+) -> nexar_core::Result<usize> {
+    let connected_peers =
+        establish_rdma_mesh(comm, RdmaMeshConfig::default(), |_peer| {
+            Ok(Arc::clone(&device))
+        })
+        .await?;
+    Ok(connected_peers)
 }
 ```
 

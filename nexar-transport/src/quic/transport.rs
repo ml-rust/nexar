@@ -12,7 +12,7 @@ use nexar_core::{
     TransportKind, TransportProfile,
 };
 use quinn::VarInt;
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::quic::connection::{QuicConnection, QuicCounters, verify_and_wrap_connection};
@@ -345,23 +345,23 @@ fn spawn_accept_driver(
     tx: mpsc::Sender<Result<Arc<QuicConnection>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let mut handshakes = JoinSet::new();
         loop {
             tokio::select! {
-                incoming = endpoint.accept() => {
+                () = tx.closed() => break,
+                incoming = endpoint.accept(), if handshakes.len() < MAX_CONCURRENT_HANDSHAKES => {
                     let Some(incoming) = incoming else {
-                        break;
-                    };
-                    let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
                         break;
                     };
                     let tx = tx.clone();
                     let tls = tls.clone();
                     handshakes.spawn(async move {
-                        let _permit = permit;
                         let res = accept_one(incoming, &tls, local_addr).await;
-                        let _ = tx.send(res).await;
+                        if res.is_ok() {
+                            let _ = tx.send(res).await;
+                        } else {
+                            let _ = tx.try_send(res);
+                        }
                     });
                 }
                 _ = handshakes.join_next(), if !handshakes.is_empty() => {}

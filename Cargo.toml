@@ -32,7 +32,7 @@ indexing_slicing = "deny"
 nexar-cluster = { version = "0.4", path = "nexar-cluster" }
 nexar-core = { version = "0.4", path = "nexar-core" }
 nexar-session = { version = "0.4", path = "nexar-session" }
-nexar-sim = { version = "0.4", path = "nexar-sim" }
+nexar-sim = { path = "nexar-sim" }
 nexar-transport = { version = "0.4", path = "nexar-transport" }
 arc-swap = "1"
 bytes = "1"

@@ -121,7 +121,7 @@ impl MuxConnection {
         let max_frame_bytes = tuning
             .max_frame_bytes
             .min(tuning.conn_recv_window)
-            .min(u64::from(u32::MAX))
+            .min(u64::try_from(crate::mux::frame::MAX_DIRECT_ALLOC_BYTES).unwrap_or(64 * 1024))
             .max(1);
 
         let shared = Arc::new(MuxShared {
@@ -435,5 +435,61 @@ impl Connection for MuxConnection {
 
     fn closed(&self) -> BoxFuture<'_, NexarError> {
         Box::pin(self.wait_closed_err())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use nexar_core::{PeerId, TransportProfile};
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+    use crate::mux::frame::{FrameHeader, MAX_DIRECT_ALLOC_BYTES};
+
+    #[tokio::test]
+    async fn datacenter_profile_caps_inbound_frame_len_to_direct_alloc_limit() {
+        let tuning = TransportProfile::Datacenter.tuning();
+        assert!(tuning.max_frame_bytes > MAX_DIRECT_ALLOC_BYTES as u64);
+
+        let (srv_io, mut cli_io) = tokio::io::duplex(64 * 1024);
+        let addr = PeerAddr::Socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let claims = PeerClaims::from_peer_id(PeerId::from_spki_sha256([7u8; 32]));
+        let conn = MuxConnection::new(
+            srv_io,
+            claims,
+            TransportKind::TcpTls,
+            addr.clone(),
+            addr,
+            &tuning,
+            false,
+        )
+        .unwrap();
+
+        let oversized = (MAX_DIRECT_ALLOC_BYTES + 1) as u32;
+        let hdr = FrameHeader {
+            kind: FrameKind::Data,
+            priority: 1,
+            flags: 0,
+            stream_id: 0,
+            len: oversized,
+        };
+        cli_io.write_all(&hdr.encode()).await.unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), conn.closed())
+            .await
+            .expect("connection must reject oversized frame immediately");
+        match err {
+            NexarError::PeerDisconnected { reason } => {
+                assert!(
+                    reason.contains("exceeds max 65536"),
+                    "unexpected close reason: {reason}"
+                );
+            }
+            other => panic!("expected PeerDisconnected, got {other:?}"),
+        }
     }
 }

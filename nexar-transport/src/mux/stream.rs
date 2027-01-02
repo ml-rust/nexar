@@ -213,16 +213,23 @@ impl SendStream for MuxSendStream {
         if self.finished || self.reset {
             return Err(NexarError::Closed);
         }
-        self.reset = true;
-        self.table.remove_send(self.stream_id);
-        self.mark_closed();
         if !self
             .writer
             .try_enqueue(Frame::reset(self.stream_id, error_code))
-            && self.writer.is_closed()
         {
-            return Err(NexarError::Closed);
+            if self.writer.is_closed() {
+                self.reset = true;
+                self.table.remove_send(self.stream_id);
+                self.mark_closed();
+                return Err(NexarError::Closed);
+            }
+            return Err(NexarError::Backpressure {
+                limit: "mux_control_queue",
+            });
         }
+        self.reset = true;
+        self.table.remove_send(self.stream_id);
+        self.mark_closed();
         Ok(())
     }
 
@@ -415,19 +422,29 @@ impl RecvStream for MuxRecvStream {
         if self.eof || self.stopped {
             return Ok(());
         }
+        if !self
+            .writer
+            .try_enqueue(Frame::stop_sending(self.stream_id, error_code))
+        {
+            if self.writer.is_closed() {
+                self.stopped = true;
+                self.release_pending();
+                let _ = self.state.mark_stopped_and_drain();
+                self.table.remove_recv(self.stream_id);
+                self.writer.remove_stream_window(self.stream_id);
+                self.mark_closed();
+                return Err(NexarError::Closed);
+            }
+            return Err(NexarError::Backpressure {
+                limit: "mux_control_queue",
+            });
+        }
         self.stopped = true;
         self.release_pending();
         let _ = self.state.mark_stopped_and_drain();
         self.table.remove_recv(self.stream_id);
         self.writer.remove_stream_window(self.stream_id);
         self.mark_closed();
-        if !self
-            .writer
-            .try_enqueue(Frame::stop_sending(self.stream_id, error_code))
-            && self.writer.is_closed()
-        {
-            return Err(NexarError::Closed);
-        }
         Ok(())
     }
 }
