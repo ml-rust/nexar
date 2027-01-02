@@ -1,159 +1,436 @@
-//! Integration tests for the hierarchical communicator.
-//!
-//! These tests require CUDA GPUs and NCCL to be available.
-//! Run with: cargo test -p nexar-nccl
-//!
-//! On systems without CUDA, these tests will fail at NCCL initialization.
-//! Gate execution with: `NEXAR_NCCL_TEST=1 cargo test -p nexar-nccl`
+//! Integration tests for `nexar-nccl` single-node and multi-node hierarchical collectives.
 
-use nexar::types::{DataType, ReduceOp};
-use nexar_nccl::topology::NodeTopology;
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    unsafe_code
+)]
 
-#[test]
-fn test_type_mappings() {
-    use cudarc::nccl::sys;
-    use nexar_nccl::{to_nccl_dtype, to_nccl_op};
+use std::sync::Arc;
+use std::time::Duration;
 
-    assert_eq!(
-        to_nccl_dtype(DataType::F32),
-        sys::ncclDataType_t::ncclFloat32
-    );
-    assert_eq!(
-        to_nccl_dtype(DataType::F64),
-        sys::ncclDataType_t::ncclFloat64
-    );
-    assert_eq!(
-        to_nccl_dtype(DataType::F16),
-        sys::ncclDataType_t::ncclFloat16
-    );
-    assert_eq!(
-        to_nccl_dtype(DataType::BF16),
-        sys::ncclDataType_t::ncclBfloat16
-    );
-    assert_eq!(to_nccl_dtype(DataType::I8), sys::ncclDataType_t::ncclInt8);
-    assert_eq!(to_nccl_dtype(DataType::I32), sys::ncclDataType_t::ncclInt32);
-    assert_eq!(to_nccl_dtype(DataType::I64), sys::ncclDataType_t::ncclInt64);
-    assert_eq!(to_nccl_dtype(DataType::U8), sys::ncclDataType_t::ncclUint8);
-    assert_eq!(
-        to_nccl_dtype(DataType::U32),
-        sys::ncclDataType_t::ncclUint32
-    );
-    assert_eq!(
-        to_nccl_dtype(DataType::U64),
-        sys::ncclDataType_t::ncclUint64
-    );
+use cyphr_core::{OsCsprng, ResourceLimits};
+use cyphr_identity::{PeerIdentityVerifier, TrustPolicy};
+use cyphr_keys::KeyAlgorithm;
+use cyphr_pki::{ClusterCa, LeafCertRequest};
+use nexar_cluster::{
+    ClusterConfig, Communicator, CpuAdapter, DataType, DiscoveryProvider, DiscoveryRequest,
+    PeerDescriptor, Rank, ReduceOp, StaticDiscovery, TopologyStrategy,
+};
+use nexar_core::{DialTarget, PeerAddr, Transport, TransportProfile};
+use nexar_nccl::{HierarchicalComm, MockGpuCluster, form_hierarchical_comm};
+use nexar_sim::{SimNetwork, SimTransport};
+use nexar_transport::{RevocationHub, TlsConfig, TlsIdentity, current_unix_secs};
+use tokio::task::JoinSet;
 
-    assert_eq!(to_nccl_op(ReduceOp::Sum), sys::ncclRedOp_t::ncclSum);
-    assert_eq!(to_nccl_op(ReduceOp::Prod), sys::ncclRedOp_t::ncclProd);
-    assert_eq!(to_nccl_op(ReduceOp::Min), sys::ncclRedOp_t::ncclMin);
-    assert_eq!(to_nccl_op(ReduceOp::Max), sys::ncclRedOp_t::ncclMax);
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn dummy_tls_config() -> Arc<TlsConfig> {
+    let now = current_unix_secs();
+    let ca = ClusterCa::generate(
+        "nccl-sim-ca",
+        KeyAlgorithm::Ed25519,
+        now - 60,
+        now + 3600,
+        &OsCsprng,
+    )
+    .unwrap();
+    let req = LeafCertRequest::new("sim.local", now - 60, now + 3600)
+        .with_dns_san("sim.local")
+        .with_server_auth(true)
+        .with_client_auth(true);
+    let leaf = ca
+        .issue_leaf(&req, KeyAlgorithm::Ed25519, &OsCsprng)
+        .unwrap();
+    let id = Arc::new(
+        TlsIdentity::from_pkcs8(
+            vec![leaf.cert.der().to_vec()],
+            leaf.key_pkcs8_der.as_ref().unwrap(),
+        )
+        .unwrap(),
+    );
+    let rev = Arc::new(RevocationHub::empty());
+    let pv = Arc::new(
+        PeerIdentityVerifier::new(
+            TrustPolicy::PrivateCa {
+                anchors: vec![ca.trust_anchor()],
+            },
+            ResourceLimits::default(),
+        )
+        .unwrap()
+        .with_crl_store(rev.crl_store()),
+    );
+    Arc::new(TlsConfig::new(id, pv, rev))
 }
 
-#[test]
-fn test_nccl_id_serialization() {
-    use nexar_nccl::group::{id_from_bytes, id_to_bytes};
-
-    let mut internal = [0i8; 128];
-    for (i, val) in internal.iter_mut().enumerate() {
-        *val = (i % 127) as i8;
+async fn form_sim_cluster(cluster_id: &str, n: u32) -> Vec<Arc<Communicator>> {
+    let net = SimNetwork::new(2027);
+    let tls = dummy_tls_config();
+    let mut transports: Vec<SimTransport> = Vec::with_capacity(n as usize);
+    let mut peers: Vec<PeerDescriptor> = Vec::with_capacity(n as usize);
+    for r in 0..n {
+        let name = format!("nccl-node-{r}");
+        let tx = net.transport(&name);
+        let peer_id = tx.claims().peer_id;
+        peers.push(PeerDescriptor {
+            rank: Rank(r),
+            peer_id,
+            addr: DialTarget::Sim(name),
+            server_name: None,
+        });
+        transports.push(tx);
     }
-    let id = cudarc::nccl::safe::Id::uninit(internal);
 
-    let bytes = id_to_bytes(&id);
-    assert_eq!(bytes.len(), 128);
+    let mut set = JoinSet::new();
+    for r in 0..n {
+        let tx: Arc<dyn Transport> = Arc::new(transports[r as usize].clone());
+        let disc = StaticDiscovery::new(cluster_id, n, Rank(r), peers.clone(), Arc::clone(&tls));
+        let req = DiscoveryRequest {
+            cluster_id: cluster_id.to_owned(),
+            local_peer_id: peers[r as usize].peer_id,
+            local_addr: PeerAddr::Sim(format!("nccl-node-{r}")),
+            expected_world_size: n,
+            preferred_rank: Some(Rank(r)),
+            timeout: TEST_TIMEOUT,
+        };
+        let cfg = ClusterConfig {
+            topology: TopologyStrategy::FullMesh,
+            handshake_timeout: TEST_TIMEOUT,
+            io_timeout: TEST_TIMEOUT,
+            transport_profile: TransportProfile::Datacenter,
+            ..ClusterConfig::default()
+        };
+        set.spawn(async move {
+            let membership = disc.discover(&req).await.unwrap();
+            let comm = Communicator::form(tx, membership, cfg).await.unwrap();
+            (r, Arc::new(comm))
+        });
+    }
 
-    let recovered = id_from_bytes(&bytes);
-    let recovered_bytes = id_to_bytes(&recovered);
-    assert_eq!(bytes, recovered_bytes);
+    let mut out = vec![None; n as usize];
+    while let Some(res) = tokio::time::timeout(TEST_TIMEOUT, set.join_next())
+        .await
+        .unwrap()
+    {
+        let (r, comm) = res.unwrap();
+        out[r as usize] = Some(comm);
+    }
+    out.into_iter().map(Option::unwrap).collect()
 }
 
-#[test]
-fn test_node_topology_construction() {
-    let topo = NodeTopology {
-        hostname: "node0".into(),
-        local_ranks: vec![0, 1, 2, 3],
-        local_rank_idx: 0,
-        lead_rank: 0,
-        inter_node_leads: vec![0, 4],
-        node_idx: 0,
-        num_nodes: 2,
-        nodes: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
-    };
-
-    assert!(topo.is_lead());
-    assert!(!topo.is_single_node());
-    assert_eq!(topo.local_world_size(), 4);
-    assert_eq!(topo.num_nodes, 2);
+async fn shutdown_worlds(worlds: &[Arc<Communicator>]) {
+    let mut set = JoinSet::new();
+    for world in worlds {
+        let w = Arc::clone(world);
+        set.spawn(async move {
+            w.shutdown().await.unwrap();
+        });
+    }
+    while let Some(res) = tokio::time::timeout(TEST_TIMEOUT, set.join_next())
+        .await
+        .unwrap()
+    {
+        res.unwrap();
+    }
 }
 
-#[test]
-fn test_node_topology_non_lead() {
-    let topo = NodeTopology {
-        hostname: "node1".into(),
-        local_ranks: vec![4, 5, 6, 7],
-        local_rank_idx: 2,
-        lead_rank: 4,
-        inter_node_leads: vec![0, 4],
-        node_idx: 1,
-        num_nodes: 2,
-        nodes: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
-    };
+#[tokio::test]
+async fn single_node_dispatches_directly_to_gpu_backend() {
+    let worlds = form_sim_cluster("nccl-single", 2).await;
+    let node_gpu = MockGpuCluster::new(2);
 
-    assert!(!topo.is_lead());
-    assert_eq!(topo.local_world_size(), 4);
+    let mut form_set = JoinSet::new();
+    for (r, world) in worlds.iter().enumerate() {
+        let w = Arc::clone(world);
+        let gpu = node_gpu.backend(r).unwrap();
+        form_set.spawn(async move {
+            let hc = form_hierarchical_comm(w, "single-host", gpu).await.unwrap();
+            (r, Arc::new(hc))
+        });
+    }
+    let mut comms = vec![None; 2];
+    while let Some(res) = tokio::time::timeout(TEST_TIMEOUT, form_set.join_next())
+        .await
+        .unwrap()
+    {
+        let (r, hc) = res.unwrap();
+        comms[r] = Some(hc);
+    }
+    let comms: Vec<Arc<HierarchicalComm>> = comms.into_iter().map(Option::unwrap).collect();
+    assert!(comms[0].is_single_node());
+    assert!(comms[0].rail().is_none());
+    assert!(comms[1].inter_node().is_none());
+
+    let mut set = JoinSet::new();
+    for (r, comm) in comms.iter().enumerate() {
+        let c = Arc::clone(comm);
+        set.spawn(async move {
+            let adapter = CpuAdapter;
+            let mut sum_buf = [r as f32 + 1.0, (r as f32 + 1.0) * 10.0];
+            // SAFETY: Valid stack slice held across the collective await.
+            unsafe {
+                c.all_reduce(
+                    sum_buf.as_mut_ptr() as u64,
+                    sum_buf.len(),
+                    DataType::F32,
+                    ReduceOp::Sum,
+                    &adapter,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(sum_buf, [3.0, 30.0]);
+
+            let mut bcast_buf = if r == 1 { [42.0_f32, 99.0] } else { [0.0, 0.0] };
+            // SAFETY: Valid stack slice held across the collective await.
+            unsafe {
+                c.broadcast(
+                    bcast_buf.as_mut_ptr() as u64,
+                    bcast_buf.len(),
+                    DataType::F32,
+                    Rank(1),
+                    &adapter,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(bcast_buf, [42.0, 99.0]);
+
+            let mut avg_buf = [r as f32 + 1.0, (r as f32 + 1.0) * 10.0];
+            // SAFETY: Valid stack slice held across the collective await.
+            unsafe {
+                c.all_reduce(
+                    avg_buf.as_mut_ptr() as u64,
+                    avg_buf.len(),
+                    DataType::F32,
+                    ReduceOp::Avg,
+                    &adapter,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(avg_buf, [1.5, 15.0]);
+
+            let mut red_avg = [r as f32 + 1.0, (r as f32 + 1.0) * 10.0];
+            // SAFETY: Valid stack slice held across the collective await.
+            unsafe {
+                c.reduce(
+                    red_avg.as_mut_ptr() as u64,
+                    red_avg.len(),
+                    DataType::F32,
+                    ReduceOp::Avg,
+                    Rank(0),
+                    &adapter,
+                )
+                .await
+                .unwrap();
+            }
+            if r == 0 {
+                assert_eq!(red_avg, [1.5, 15.0]);
+            }
+
+            let rs_send = [
+                r as f32 + 1.0,
+                r as f32 + 2.0,
+                r as f32 + 3.0,
+                r as f32 + 4.0,
+            ];
+            let rs_orig = rs_send;
+            let mut rs_recv = [0.0_f32; 2];
+            // SAFETY: Valid stack slices held across the collective await.
+            unsafe {
+                c.reduce_scatter(
+                    rs_send.as_ptr() as u64,
+                    rs_recv.as_mut_ptr() as u64,
+                    2,
+                    DataType::F32,
+                    ReduceOp::Avg,
+                    &adapter,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(rs_send, rs_orig);
+            if r == 0 {
+                assert_eq!(rs_recv, [1.5, 2.5]);
+            } else {
+                assert_eq!(rs_recv, [3.5, 4.5]);
+            }
+
+            c.barrier().await.unwrap();
+        });
+    }
+    while let Some(res) = tokio::time::timeout(TEST_TIMEOUT, set.join_next())
+        .await
+        .unwrap()
+    {
+        res.unwrap();
+    }
+
+    assert_eq!(node_gpu.all_reduce_calls(), 4);
+    assert_eq!(node_gpu.reduce_calls(), 2);
+    assert_eq!(node_gpu.reduce_scatter_calls(), 2);
+    assert_eq!(node_gpu.broadcast_calls(), 2);
+    assert_eq!(node_gpu.barrier_calls(), 2);
+
+    drop(comms);
+    shutdown_worlds(&worlds).await;
 }
 
-#[test]
-fn test_single_node_topology() {
-    let topo = NodeTopology {
-        hostname: "node0".into(),
-        local_ranks: vec![0, 1],
-        local_rank_idx: 0,
-        lead_rank: 0,
-        inter_node_leads: vec![0],
-        node_idx: 0,
-        num_nodes: 1,
-        nodes: vec![vec![0, 1]],
-    };
+#[tokio::test]
+async fn multi_node_hierarchical_collectives_coordinate_gpu_and_rail() {
+    let worlds = form_sim_cluster("nccl-multi", 4).await;
+    let node0_gpu = MockGpuCluster::new(2);
+    let node1_gpu = MockGpuCluster::new(2);
 
-    assert!(topo.is_single_node());
-    assert!(topo.is_lead());
-}
+    let mut form_set = JoinSet::new();
+    for (r, world) in worlds.iter().enumerate() {
+        let w = Arc::clone(world);
+        let node_name = if r < 2 { "node-0" } else { "node-1" };
+        let gpu = if r < 2 {
+            node0_gpu.backend(r).unwrap()
+        } else {
+            node1_gpu.backend(r - 2).unwrap()
+        };
+        form_set.spawn(async move {
+            let hc = form_hierarchical_comm(w, node_name, gpu).await.unwrap();
+            (r, Arc::new(hc))
+        });
+    }
+    let mut comms = vec![None; 4];
+    while let Some(res) = tokio::time::timeout(TEST_TIMEOUT, form_set.join_next())
+        .await
+        .unwrap()
+    {
+        let (r, hc) = res.unwrap();
+        comms[r] = Some(hc);
+    }
+    let comms: Vec<Arc<HierarchicalComm>> = comms.into_iter().map(Option::unwrap).collect();
 
-#[test]
-fn test_error_types() {
-    use nexar_nccl::NcclCommError;
+    assert_eq!(comms[0].num_nodes(), 2);
+    assert_eq!(comms[0].local_world_size(), 2);
+    assert!(comms[0].is_lead());
+    assert!(!comms[1].is_lead());
+    assert!(comms[2].is_lead());
+    assert!(!comms[3].is_lead());
+    assert_eq!(comms[0].inter_node().unwrap().world_size(), 2);
+    assert!(comms[1].inter_node().is_none());
 
-    let e = NcclCommError::Topology {
-        reason: "test".into(),
-    };
-    assert!(e.to_string().contains("test"));
+    let mut set = JoinSet::new();
+    for (r, comm) in comms.iter().enumerate() {
+        let c = Arc::clone(comm);
+        set.spawn(async move {
+            let adapter = CpuAdapter;
 
-    let e = NcclCommError::InvalidRank {
-        rank: 5,
-        world_size: 4,
-    };
-    assert!(e.to_string().contains("5"));
+            // Hierarchical Sum all_reduce: (1 + 2 + 3 + 4) = 10, (2 + 4 + 6 + 8) = 20.
+            let base = (r + 1) as f32;
+            let mut sum_buf = [base, base * 2.0];
+            // SAFETY: Valid stack slice held across the collective await.
+            unsafe {
+                c.all_reduce(
+                    sum_buf.as_mut_ptr() as u64,
+                    sum_buf.len(),
+                    DataType::F32,
+                    ReduceOp::Sum,
+                    &adapter,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(sum_buf, [10.0, 20.0]);
 
-    let e = NcclCommError::NotLeadRank { rank: 3 };
-    assert!(e.to_string().contains("3"));
+            // Hierarchical Avg all_reduce: (10, 20) / 4 = (2.5, 5.0).
+            let mut avg_buf = [base, base * 2.0];
+            // SAFETY: Valid stack slice held across the collective await.
+            unsafe {
+                c.all_reduce(
+                    avg_buf.as_mut_ptr() as u64,
+                    avg_buf.len(),
+                    DataType::F32,
+                    ReduceOp::Avg,
+                    &adapter,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(avg_buf, [2.5, 5.0]);
 
-    let e = NcclCommError::Bootstrap {
-        reason: "failed".into(),
-    };
-    assert!(e.to_string().contains("failed"));
-}
+            // Hierarchical broadcast from non-lead rank 3 on node-1.
+            let mut bcast_buf = if r == 3 {
+                [77.0_f32, 88.0, 99.0]
+            } else {
+                [0.0; 3]
+            };
+            // SAFETY: Valid stack slice held across the collective await.
+            unsafe {
+                c.broadcast(
+                    bcast_buf.as_mut_ptr() as u64,
+                    bcast_buf.len(),
+                    DataType::F32,
+                    Rank(3),
+                    &adapter,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(bcast_buf, [77.0, 88.0, 99.0]);
 
-#[test]
-fn interleaved_ranks_find_their_nodes() {
-    let names: Vec<String> = ["a", "b", "a", "b", "a"].map(String::from).to_vec();
-    let topo = NodeTopology::from_hostnames(3, &names).unwrap();
-    assert_eq!(topo.nodes, [vec![0, 2, 4], vec![1, 3]]);
-    assert_eq!((topo.node_idx, topo.local_rank_idx), (1, 1));
-    assert_eq!((topo.lead_rank, topo.num_nodes), (1, 2));
-    assert_eq!(topo.inter_node_leads, [0, 1]);
-    assert_eq!(topo.locate(4), Some((0, 2)));
-    assert_eq!(topo.locate(5), None);
-    assert!(!topo.is_uniform());
-    assert!(NodeTopology::from_hostnames(5, &names).is_err());
+            // Hierarchical reduce to non-lead rank 1 on node-0.
+            let mut red_buf = [base, base * 3.0];
+            // SAFETY: Valid stack slice held across the collective await.
+            unsafe {
+                c.reduce(
+                    red_buf.as_mut_ptr() as u64,
+                    red_buf.len(),
+                    DataType::F32,
+                    ReduceOp::Sum,
+                    Rank(1),
+                    &adapter,
+                )
+                .await
+                .unwrap();
+            }
+            if r == 1 {
+                assert_eq!(red_buf, [10.0, 30.0]);
+            }
+
+            // Hierarchical all_gather across uniform 2x2 cluster.
+            let send = [r as i32 * 10 + 1, r as i32 * 10 + 2];
+            let mut gathered = [0i32; 8];
+            // SAFETY: Valid stack slices held across the collective await.
+            unsafe {
+                c.all_gather(
+                    send.as_ptr() as u64,
+                    gathered.as_mut_ptr() as u64,
+                    send.len(),
+                    DataType::I32,
+                    &adapter,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(gathered, [1, 2, 11, 12, 21, 22, 31, 32]);
+
+            // Two-level barrier.
+            c.barrier().await.unwrap();
+        });
+    }
+    while let Some(res) = tokio::time::timeout(TEST_TIMEOUT, set.join_next())
+        .await
+        .unwrap()
+    {
+        res.unwrap();
+    }
+
+    assert!(node0_gpu.reduce_calls() > 0);
+    assert!(node0_gpu.broadcast_calls() > 0);
+    assert!(node0_gpu.all_gather_calls() > 0);
+    assert!(node0_gpu.barrier_calls() > 0);
+    assert!(node1_gpu.reduce_calls() > 0);
+    assert!(node1_gpu.broadcast_calls() > 0);
+
+    drop(comms);
+    shutdown_worlds(&worlds).await;
 }

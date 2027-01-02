@@ -3,7 +3,7 @@ name = "nexar-nccl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "NCCL integration for nexar: a hierarchical communicator with NCCL inside a node and nexar between nodes"
+description = "Hierarchical GPU collective communicator combining intra-node GPU collectives with nexar-cluster"
 license.workspace = true
 repository.workspace = true
 keywords = ["nccl", "gpu", "distributed", "allreduce", "hpc"]
@@ -11,16 +11,25 @@ readme = "README.md"
 categories = ["network-programming"]
 
 [dependencies]
-nexar.workspace = true
-cudarc = { workspace = true, features = ["nccl"] }
+bytes.workspace = true
+cudarc = { workspace = true, features = ["nccl"], optional = true }
+nexar-cluster.workspace = true
+nexar-core.workspace = true
 tokio.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
-gethostname = "1"
-indexmap.workspace = true
 
 [dev-dependencies]
+cyphr-core = { workspace = true, features = ["std"] }
+cyphr-identity = { workspace = true, features = ["std", "pki"] }
+cyphr-keys = { workspace = true, features = ["std"] }
+cyphr-pki = { workspace = true, features = ["std"] }
+nexar-sim.workspace = true
+nexar-transport.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
-# Intentional opt-out from workspace lints until facade migration.
+[features]
+default = []
+nccl = ["dep:cudarc"]
+
 [lints]
+workspace = true

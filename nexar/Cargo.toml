@@ -3,33 +3,34 @@ name = "nexar"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Distributed runtime for Rust, an alternative to MPI: QUIC transport, messaging and collectives with no mpirun"
+description = "Unified pure-Rust facade for Nexar encrypted transport, sessions, RPC, streaming, relay, and optional cluster collectives"
 license.workspace = true
 repository.workspace = true
 readme = "../README.md"
-keywords = ["distributed", "quic", "mpi", "allreduce", "hpc"]
-categories = ["network-programming", "asynchronous", "science"]
+keywords = ["distributed", "quic", "tls", "rpc", "networking"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = ["fleet"]
+fleet = ["http-tunnel"]
+cluster = ["fleet", "dep:nexar-cluster"]
+ipc = ["nexar-transport/ipc"]
+http-tunnel = ["nexar-transport/http-tunnel"]
+full = ["fleet", "cluster", "ipc", "http-tunnel"]
 
 [dependencies]
-quinn = "0.11"
-rustls = { version = "0.23", default-features = false, features = [
-  "ring",
-  "std",
-] }
-rkyv = { version = "0.8", features = ["alloc"] }
-tokio.workspace = true
-bytes = "1"
-thiserror.workspace = true
-tracing.workspace = true
-rcgen = { version = "0.14", features = ["x509-parser"] }
-crossbeam-queue.workspace = true
-futures = "0.3"
-half = "2"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+nexar-cluster = { workspace = true, optional = true }
+nexar-core.workspace = true
+nexar-session.workspace = true
+nexar-transport.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
-tracing-subscriber = "0.3"
+bytes.workspace = true
+cyphr-core = { workspace = true, features = ["std"] }
+cyphr-identity = { workspace = true, features = ["std", "pki"] }
+cyphr-keys = { workspace = true, features = ["std"] }
+cyphr-pki = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
-# Intentional opt-out from workspace lints until facade migration.
 [lints]
+workspace = true

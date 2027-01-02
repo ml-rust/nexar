@@ -1,200 +1,234 @@
-//! Integration tests for nexar-rdma mesh establishment.
-//!
-//! These tests bootstrap a local cluster via nexar, then call
-//! `establish_rdma_mesh` to attach RDMA state. On machines without
-//! InfiniBand hardware, the RDMA setup gracefully falls back to
-//! QUIC-only transport (logged as a warning).
+//! End-to-end integration tests for `nexar-rdma` mesh bootstrap over `nexar-sim`.
 
-use nexar::{CpuAdapter, DataType, NexarClient, ReduceOp};
-use nexar_rdma::bootstrap::establish_rdma_mesh_local;
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-/// Helper: bootstrap + RDMA mesh, then run a collective across N clients.
-async fn run_with_rdma<F, Fut>(world_size: u32, f: F)
-where
-    F: Fn(Arc<NexarClient>) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    let adapter = Arc::new(CpuAdapter::new());
-    let clients = NexarClient::bootstrap_local(world_size, adapter)
-        .await
+use bytes::Bytes;
+use cyphr_core::{OsCsprng, ResourceLimits};
+use cyphr_identity::{PeerIdentityVerifier, TrustPolicy};
+use cyphr_keys::KeyAlgorithm;
+use cyphr_pki::{ClusterCa, LeafCertRequest};
+use nexar_cluster::{
+    ClusterConfig, Communicator, DiscoveryProvider, DiscoveryRequest, PeerDescriptor, Rank,
+    StaticDiscovery, TopologyStrategy,
+};
+use nexar_core::{DialTarget, NexarError, PeerAddr, Transport, TransportProfile};
+use nexar_rdma::{
+    LoopbackRdmaDevice, RdmaMeshConfig, discover_devices, establish_rdma_mesh, loopback_pair,
+};
+use nexar_sim::{SimNetwork, SimTransport};
+use nexar_transport::{RevocationHub, TlsConfig, TlsIdentity, current_unix_secs};
+use tokio::task::JoinSet;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn dummy_tls_config() -> Arc<TlsConfig> {
+    let now = current_unix_secs();
+    let ca = ClusterCa::generate(
+        "rdma-sim-ca",
+        KeyAlgorithm::Ed25519,
+        now - 60,
+        now + 3600,
+        &OsCsprng,
+    )
+    .unwrap();
+    let req = LeafCertRequest::new("sim.local", now - 60, now + 3600)
+        .with_dns_san("sim.local")
+        .with_server_auth(true)
+        .with_client_auth(true);
+    let leaf = ca
+        .issue_leaf(&req, KeyAlgorithm::Ed25519, &OsCsprng)
         .unwrap();
+    let id = Arc::new(
+        TlsIdentity::from_pkcs8(
+            vec![leaf.cert.der().to_vec()],
+            leaf.key_pkcs8_der.as_ref().unwrap(),
+        )
+        .unwrap(),
+    );
+    let rev = Arc::new(RevocationHub::empty());
+    let pv = Arc::new(
+        PeerIdentityVerifier::new(
+            TrustPolicy::PrivateCa {
+                anchors: vec![ca.trust_anchor()],
+            },
+            ResourceLimits::default(),
+        )
+        .unwrap()
+        .with_crl_store(rev.crl_store()),
+    );
+    Arc::new(TlsConfig::new(id, pv, rev))
+}
 
-    // Attempt to establish RDMA mesh (falls back to QUIC if no IB hardware).
-    establish_rdma_mesh_local(&clients).await;
-
-    let clients: Vec<Arc<NexarClient>> = clients.into_iter().map(Arc::new).collect();
-
-    let f = Arc::new(f);
-    let mut handles = Vec::new();
-    for c in &clients {
-        let c = Arc::clone(c);
-        let f = Arc::clone(&f);
-        handles.push(tokio::spawn(async move { f(c).await }));
+async fn form_sim_cluster(cluster_id: &str, n: u32) -> Vec<Arc<Communicator>> {
+    let net = SimNetwork::new(99);
+    let tls = dummy_tls_config();
+    let mut transports: Vec<SimTransport> = Vec::with_capacity(n as usize);
+    let mut peers: Vec<PeerDescriptor> = Vec::with_capacity(n as usize);
+    for r in 0..n {
+        let name = format!("rdma-node-{r}");
+        let tx = net.transport(&name);
+        let peer_id = tx.claims().peer_id;
+        peers.push(PeerDescriptor {
+            rank: Rank(r),
+            peer_id,
+            addr: DialTarget::Sim(name),
+            server_name: None,
+        });
+        transports.push(tx);
     }
-    for h in handles {
-        h.await.unwrap();
-    }
-}
 
-#[tokio::test]
-async fn test_rdma_mesh_bootstrap_2_nodes() {
-    let adapter = Arc::new(CpuAdapter::new());
-    let clients = NexarClient::bootstrap_local(2, adapter).await.unwrap();
-    establish_rdma_mesh_local(&clients).await;
-    assert_eq!(clients.len(), 2);
-    assert_eq!(clients[0].rank(), 0);
-    assert_eq!(clients[1].rank(), 1);
-}
-
-#[tokio::test]
-async fn test_rdma_mesh_bootstrap_4_nodes() {
-    let adapter = Arc::new(CpuAdapter::new());
-    let clients = NexarClient::bootstrap_local(4, adapter).await.unwrap();
-    establish_rdma_mesh_local(&clients).await;
-    for (i, c) in clients.iter().enumerate() {
-        assert_eq!(c.rank() as usize, i);
-        assert_eq!(c.world_size(), 4);
-    }
-}
-
-#[tokio::test]
-async fn test_send_recv_with_rdma_mesh() {
-    // Tests that point-to-point send/recv works after RDMA mesh setup.
-    run_with_rdma(2, |client| async move {
-        let rank = client.rank();
-        let send_data: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
-        let mut recv_buf: Vec<f32> = vec![0.0; 4];
-        let size = send_data.len() * std::mem::size_of::<f32>();
-
-        if rank == 0 {
-            unsafe {
-                client
-                    .send(send_data.as_ptr() as u64, size, 1, 99)
-                    .await
-                    .unwrap();
-            }
-        } else {
-            unsafe {
-                client
-                    .recv(recv_buf.as_mut_ptr() as u64, size, 0, 99)
-                    .await
-                    .unwrap();
-            }
-            assert_eq!(recv_buf, vec![1.0, 2.0, 3.0, 4.0]);
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn test_allreduce_with_rdma_mesh() {
-    run_with_rdma(4, |client| async move {
-        let rank = client.rank();
-        let mut data: Vec<f32> = vec![rank as f32 + 1.0; 8];
-        let ptr = data.as_mut_ptr() as u64;
-        let count = data.len();
-
-        unsafe {
-            client
-                .all_reduce(ptr, count, DataType::F32, ReduceOp::Sum)
-                .await
-                .unwrap();
-        }
-
-        // Sum of 1+2+3+4 = 10
-        let expected = 10.0f32;
-        for &v in &data {
-            assert!(
-                (v - expected).abs() < 1e-6,
-                "rank {rank}: expected {expected}, got {v}"
-            );
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn test_broadcast_with_rdma_mesh() {
-    run_with_rdma(3, |client| async move {
-        let rank = client.rank();
-        let mut data: Vec<f32> = if rank == 0 {
-            vec![42.0; 4]
-        } else {
-            vec![0.0; 4]
+    let mut set = JoinSet::new();
+    for r in 0..n {
+        let tx: Arc<dyn Transport> = Arc::new(transports[r as usize].clone());
+        let disc = StaticDiscovery::new(cluster_id, n, Rank(r), peers.clone(), Arc::clone(&tls));
+        let req = DiscoveryRequest {
+            cluster_id: cluster_id.to_owned(),
+            local_peer_id: peers[r as usize].peer_id,
+            local_addr: PeerAddr::Sim(format!("rdma-node-{r}")),
+            expected_world_size: n,
+            preferred_rank: Some(Rank(r)),
+            timeout: TEST_TIMEOUT,
         };
-        let ptr = data.as_mut_ptr() as u64;
-
-        unsafe {
-            client
-                .broadcast(ptr, data.len(), DataType::F32, 0)
-                .await
-                .unwrap();
-        }
-
-        for &v in &data {
-            assert_eq!(v, 42.0, "rank {rank}: expected 42.0, got {v}");
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn test_gather_with_rdma_mesh() {
-    run_with_rdma(3, |client| async move {
-        let rank = client.rank();
-        let send_data: Vec<f32> = vec![(rank + 1) as f32; 2];
-        let mut recv_data: Vec<f32> = vec![0.0; 6];
-
-        let send_ptr = send_data.as_ptr() as u64;
-        let recv_ptr = recv_data.as_mut_ptr() as u64;
-
-        unsafe {
-            client
-                .gather(send_ptr, recv_ptr, 2, DataType::F32, 0)
-                .await
-                .unwrap();
-        }
-
-        if rank == 0 {
-            assert_eq!(recv_data, vec![1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn test_scatter_with_rdma_mesh() {
-    run_with_rdma(3, |client| async move {
-        let rank = client.rank();
-        let send_data: Vec<f32> = vec![10.0, 11.0, 20.0, 21.0, 30.0, 31.0];
-        let mut recv_data: Vec<f32> = vec![0.0; 2];
-
-        let send_ptr = send_data.as_ptr() as u64;
-        let recv_ptr = recv_data.as_mut_ptr() as u64;
-
-        unsafe {
-            client
-                .scatter(send_ptr, recv_ptr, 2, DataType::F32, 0)
-                .await
-                .unwrap();
-        }
-
-        let expected = match rank {
-            0 => vec![10.0, 11.0],
-            1 => vec![20.0, 21.0],
-            2 => vec![30.0, 31.0],
-            _ => unreachable!(),
+        let cfg = ClusterConfig {
+            topology: TopologyStrategy::Ring,
+            handshake_timeout: TEST_TIMEOUT,
+            io_timeout: TEST_TIMEOUT,
+            transport_profile: TransportProfile::Datacenter,
+            ..ClusterConfig::default()
         };
-        assert_eq!(recv_data, expected, "rank {rank} scatter failed");
-    })
-    .await;
+        set.spawn(async move {
+            let membership = disc.discover(&req).await.unwrap();
+            let comm = Communicator::form(tx, membership, cfg).await.unwrap();
+            (r, Arc::new(comm))
+        });
+    }
+
+    let mut out = vec![None; n as usize];
+    while let Some(res) = tokio::time::timeout(TEST_TIMEOUT, set.join_next())
+        .await
+        .unwrap()
+    {
+        let (r, comm) = res.unwrap();
+        out[r as usize] = Some(comm);
+    }
+    out.into_iter().map(Option::unwrap).collect()
+}
+
+fn build_loopback_matrix(n: u32) -> Vec<BTreeMap<Rank, Arc<LoopbackRdmaDevice>>> {
+    let mut maps: Vec<BTreeMap<Rank, Arc<LoopbackRdmaDevice>>> =
+        (0..n).map(|_| BTreeMap::new()).collect();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let (dev_i, dev_j) = loopback_pair(format!("rdma-{i}-{j}"), format!("rdma-{j}-{i}"));
+            maps[i as usize].insert(Rank(j), Arc::new(dev_i));
+            maps[j as usize].insert(Rank(i), Arc::new(dev_j));
+        }
+    }
+    maps
 }
 
 #[tokio::test]
-async fn test_barrier_with_rdma_mesh() {
-    run_with_rdma(4, |client| async move {
-        client.barrier().await.unwrap();
+async fn establish_rdma_mesh_transfers_bulk_and_shuts_down() {
+    let _ = discover_devices();
+
+    let n = 3u32;
+    let comms = form_sim_cluster("rdma-mesh", n).await;
+    let mut device_maps = build_loopback_matrix(n);
+
+    let cfg = RdmaMeshConfig {
+        port_num: 1,
+        max_msg_bytes: 64 * 1024,
+        ..RdmaMeshConfig::default()
+    };
+
+    let mut join = JoinSet::new();
+    for r in 0..n {
+        let comm = Arc::clone(&comms[r as usize]);
+        let mut map = std::mem::take(&mut device_maps[r as usize]);
+        join.spawn(async move {
+            let count = establish_rdma_mesh(&comm, cfg, |peer| {
+                map.remove(&peer)
+                    .ok_or_else(|| NexarError::InvalidConfig(format!("missing device for {peer}")))
+            })
+            .await
+            .unwrap();
+            assert_eq!(count, (n - 1) as usize);
+        });
+    }
+    while let Some(res) = tokio::time::timeout(TEST_TIMEOUT, join.join_next())
+        .await
+        .unwrap()
+    {
+        res.unwrap();
+    }
+
+    // Verify typed BulkAccelerator registration without Any downcasting.
+    let accel_0_to_2 = comms[0].accelerator_for(Rank(2)).unwrap();
+    let accel_2_to_0 = comms[2].accelerator_for(Rank(0)).unwrap();
+    assert_eq!(accel_0_to_2.name(), "rdma");
+    assert!(accel_0_to_2.supports_zero_copy());
+    assert_eq!(accel_2_to_0.name(), "rdma");
+
+    // Bidirectional and out-of-order tagged bulk transfers.
+    let payload_a = Bytes::from(vec![0xABu8; 4096]);
+    let payload_b = Bytes::from_static(b"reply-over-rdma");
+    let payload_empty = Bytes::new();
+
+    let tx_a = Arc::clone(&accel_0_to_2);
+    let rx_a = Arc::clone(&accel_2_to_0);
+    let pa = payload_a.clone();
+    let pb = payload_b.clone();
+    let pe = payload_empty.clone();
+
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        tx_a.send_bulk(200, pa.clone()).await.unwrap();
+        tx_a.send_bulk(100, pe.clone()).await.unwrap();
+        let got_empty = rx_a.recv_bulk(100, 64).await.unwrap();
+        let got_large = rx_a.recv_bulk(200, 8192).await.unwrap();
+        assert_eq!(got_empty, pe);
+        assert_eq!(got_large, pa);
+
+        let (s_res, r_res) = tokio::join!(rx_a.send_bulk(300, pb.clone()), tx_a.recv_bulk(300, 64));
+        s_res.unwrap();
+        assert_eq!(r_res.unwrap(), pb);
     })
-    .await;
+    .await
+    .unwrap();
+
+    // Oversized send is rejected with FrameTooLarge.
+    let err = accel_0_to_2
+        .send_bulk(999, Bytes::from(vec![0u8; 64 * 1024 + 1]))
+        .await
+        .unwrap_err();
+    assert!(err.is_frame_too_large());
+
+    // Coordinated communicator shutdown also shuts down attached accelerators.
+    let mut shut = JoinSet::new();
+    for comm in &comms {
+        let c = Arc::clone(comm);
+        shut.spawn(async move {
+            c.shutdown().await.unwrap();
+        });
+    }
+    while let Some(res) = tokio::time::timeout(TEST_TIMEOUT, shut.join_next())
+        .await
+        .unwrap()
+    {
+        res.unwrap();
+    }
+
+    let post_err = accel_0_to_2
+        .send_bulk(1, Bytes::from_static(b"after-close"))
+        .await
+        .unwrap_err();
+    assert!(matches!(post_err, NexarError::Closed));
 }

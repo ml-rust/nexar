@@ -28,7 +28,7 @@ panic = "deny"
 indexing_slicing = "deny"
 
 [workspace.dependencies]
-nexar = { version = "0.4", path = "nexar" }
+nexar-cluster = { version = "0.4", path = "nexar-cluster" }
 nexar-core = { version = "0.4", path = "nexar-core" }
 nexar-session = { version = "0.4", path = "nexar-session" }
 nexar-sim = { version = "0.4", path = "nexar-sim" }
@@ -60,7 +60,6 @@ tokio-rustls = { version = "0.26", default-features = false }
 tracing = "0.1"
 thiserror = "2.0"
 crossbeam-queue = "0.3"
-indexmap = "2"
 cudarc = { version = "0.19", default-features = false, features = [
   "driver",
   "dynamic-loading",

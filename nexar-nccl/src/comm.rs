@@ -1,234 +1,163 @@
+//! Hierarchical 2D communicator combining intra-node GPU collectives with `nexar-cluster`.
+
 use std::sync::Arc;
 
-use nexar::NexarClient;
-use nexar::types::{DataType, Rank, ReduceOp};
+use nexar_cluster::{Communicator, Rank};
+use nexar_core::{NexarError, Result};
 
-use crate::error::{NcclCommError, Result};
-use crate::group::{NcclGroup, run_blocking};
-use crate::topology::NodeTopology;
+use crate::backend::GpuCollectiveBackend;
+use crate::topology::{NodeTopology, discover_topology};
 
-/// Hierarchical communicator combining NCCL intra-node with nexar inter-node.
-///
-/// For single-node clusters, all operations delegate directly to NCCL.
-/// For multi-node clusters, the 2D decomposition splits work between:
-/// - NCCL for same-node GPU-GPU (NVLink/PCIe speed)
-/// - nexar for cross-node (QUIC/RDMA)
-///
-/// # Cancellation
-///
-/// Dropping the future of a collective does not stop work that is already on
-/// the GPU. Keep the buffers until every rank is done.
-///
-/// # Shutdown
-///
-/// [`NexarClient::shutdown`] needs sole ownership of the client. Drop this
-/// communicator first, then take the client with [`Arc::into_inner`] and
-/// call `shutdown` on every rank before exit.
+/// Hierarchical communicator using a [`GpuCollectiveBackend`] inside each node and
+/// [`Communicator`] across node leads.
 pub struct HierarchicalComm {
-    /// The full nexar client (all ranks).
-    nexar: Arc<NexarClient>,
-    /// The ranks of this local index, one per node with that many GPUs, by
-    /// node index. `None` on single-node clusters.
-    rail: Option<NexarClient>,
-    /// Intra-node NCCL group.
-    nccl: Arc<NcclGroup>,
-    /// Topology information.
+    world: Arc<Communicator>,
+    rail: Option<Communicator>,
+    gpu: Arc<dyn GpuCollectiveBackend>,
     topo: NodeTopology,
 }
 
+/// Forms a [`HierarchicalComm`] by discovering node topology and splitting an inter-node rail.
+///
+/// Every rank in `world` must call this collectively.
+///
+/// # Errors
+///
+/// Returns [`NexarError::InvalidConfig`] when `gpu`'s local rank or group size mismatches the
+/// discovered topology, or any discovery/split error from `nexar-cluster`.
+pub async fn form_hierarchical_comm(
+    world: Arc<Communicator>,
+    node_name: &str,
+    gpu: Arc<dyn GpuCollectiveBackend>,
+) -> Result<HierarchicalComm> {
+    let topo = discover_topology(&world, node_name).await?;
+    if gpu.local_rank() != topo.local_rank_idx {
+        return Err(NexarError::InvalidConfig(format!(
+            "GPU local_rank {} does not match topology local_rank_idx {}",
+            gpu.local_rank(),
+            topo.local_rank_idx
+        )));
+    }
+    if gpu.local_world_size() != topo.local_world_size() {
+        return Err(NexarError::InvalidConfig(format!(
+            "GPU local_world_size {} does not match topology local_world_size {}",
+            gpu.local_world_size(),
+            topo.local_world_size()
+        )));
+    }
+
+    let rail = if topo.is_single_node() {
+        None
+    } else {
+        let color = u32::try_from(topo.local_rank_idx)
+            .map_err(|_| NexarError::InvalidConfig("local_rank_idx exceeds u32".into()))?;
+        let key = i32::try_from(topo.node_idx)
+            .map_err(|_| NexarError::InvalidConfig("node_idx exceeds i32".into()))?;
+        world.split(Some(color), key).await?
+    };
+
+    Ok(HierarchicalComm {
+        world,
+        rail,
+        gpu,
+        topo,
+    })
+}
+
 impl HierarchicalComm {
-    pub(crate) fn new(
-        nexar: Arc<NexarClient>,
-        rail: Option<NexarClient>,
-        nccl: NcclGroup,
-        topo: NodeTopology,
-    ) -> Self {
-        Self {
-            nexar,
-            rail,
-            nccl: Arc::new(nccl),
-            topo,
-        }
-    }
-
-    /// Global rank of this process.
+    /// Returns this process's global rank in the world communicator.
+    #[must_use]
     pub fn rank(&self) -> Rank {
-        self.nexar.rank()
+        self.world.rank()
     }
 
-    /// Global world size.
+    /// Returns the total number of ranks across all nodes.
+    #[must_use]
     pub fn world_size(&self) -> u32 {
-        self.nexar.world_size()
+        self.world.world_size()
     }
 
-    /// Number of nodes in the cluster.
-    pub fn num_nodes(&self) -> usize {
+    /// Returns the number of nodes in the cluster.
+    #[must_use]
+    pub const fn num_nodes(&self) -> usize {
         self.topo.num_nodes
     }
 
-    /// Number of GPUs on this node.
+    /// Returns the number of local GPUs on this node.
+    #[must_use]
     pub fn local_world_size(&self) -> usize {
         self.topo.local_world_size()
     }
 
-    /// This rank's local index on its node.
-    pub fn local_rank(&self) -> usize {
+    /// Returns this rank's local GPU index on its node.
+    #[must_use]
+    pub const fn local_rank(&self) -> usize {
         self.topo.local_rank_idx
     }
 
-    /// Whether this rank is the lead for its node.
+    /// Returns `true` when this rank is the lead rank for its node.
+    #[must_use]
     pub fn is_lead(&self) -> bool {
         self.topo.is_lead()
     }
 
-    /// Whether this is a single-node cluster.
+    /// Returns `true` when all ranks reside on a single node.
+    #[must_use]
     pub fn is_single_node(&self) -> bool {
         self.topo.is_single_node()
     }
 
-    /// Reference to the NCCL group.
-    pub fn nccl(&self) -> &NcclGroup {
-        &self.nccl
+    /// Returns the intra-node GPU backend handle.
+    #[must_use]
+    pub fn gpu(&self) -> &Arc<dyn GpuCollectiveBackend> {
+        &self.gpu
     }
 
-    /// Reference to the inter-node nexar client (only available on lead ranks).
-    pub fn inter_node(&self) -> Option<&NexarClient> {
+    /// Returns the cross-node rail communicator for lead ranks, if multi-node.
+    #[must_use]
+    pub fn inter_node(&self) -> Option<&Communicator> {
         self.rail.as_ref().filter(|_| self.is_lead())
     }
 
-    /// The ranks of this local index on every node, by node index. `None` on
-    /// single-node clusters.
-    pub fn rail(&self) -> Option<&NexarClient> {
+    /// Returns the rail communicator shared by ranks with the same `local_rank`, if multi-node.
+    #[must_use]
+    pub fn rail(&self) -> Option<&Communicator> {
         self.rail.as_ref()
     }
 
-    /// The node of a global rank, and its local index there.
-    pub(crate) fn locate(&self, rank: Rank) -> Result<(usize, usize)> {
-        self.topo.locate(rank).ok_or(NcclCommError::InvalidRank {
-            rank,
-            world_size: self.world_size(),
-        })
+    /// Returns the underlying world communicator.
+    #[must_use]
+    pub fn world(&self) -> &Arc<Communicator> {
+        &self.world
     }
 
-    /// Reference to the full nexar client.
-    pub fn nexar(&self) -> &NexarClient {
-        &self.nexar
-    }
-
-    /// Reference to the topology.
+    /// Returns the discovered [`NodeTopology`].
+    #[must_use]
     pub fn topology(&self) -> &NodeTopology {
         &self.topo
     }
 
-    /// Queue `work` on the GPU and wait until the stream has finished it.
-    pub(crate) async fn on_gpu<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&NcclGroup) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let nccl = Arc::clone(&self.nccl);
-        run_blocking(move || {
-            let out = work(&nccl);
-            // Also after an error: the GPU may still use the host buffers.
-            nccl.synchronize()?;
-            out
-        })
-        .await
-    }
-
-    /// Synchronize the CUDA stream.
+    /// Synchronizes the intra-node GPU backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend synchronization errors when applicable.
     pub fn synchronize(&self) -> Result<()> {
-        self.nccl.synchronize()
+        self.gpu.synchronize()
     }
 
-    // ========================================================================
-    // Collective operations
-    // ========================================================================
-
-    /// Hierarchical allreduce in-place.
-    ///
-    /// # Safety
-    /// `ptr` must be a valid GPU device pointer for `count * dtype.size_in_bytes()` bytes.
-    pub async unsafe fn allreduce(
-        &self,
-        ptr: u64,
-        count: usize,
-        dtype: DataType,
-        op: ReduceOp,
-    ) -> Result<()> {
-        unsafe { crate::collective::hierarchical_allreduce(self, ptr, count, dtype, op).await }
+    pub(crate) fn locate(&self, rank: Rank) -> Result<(usize, usize)> {
+        self.topo.locate(rank).ok_or_else(|| {
+            NexarError::InvalidConfig(format!(
+                "rank {rank} is out of bounds for world_size {}",
+                self.world_size()
+            ))
+        })
     }
 
-    /// Hierarchical broadcast from a global root rank.
-    ///
-    /// # Safety
-    /// `ptr` must be a valid GPU device pointer for `count * dtype.size_in_bytes()` bytes.
-    pub async unsafe fn broadcast(
-        &self,
-        ptr: u64,
-        count: usize,
-        dtype: DataType,
-        root: Rank,
-    ) -> Result<()> {
-        unsafe { crate::collective::hierarchical_broadcast(self, ptr, count, dtype, root).await }
-    }
-
-    /// Hierarchical allgather.
-    ///
-    /// # Safety
-    /// - `send_ptr`: `count * dtype.size_in_bytes()` bytes.
-    /// - `recv_ptr`: `count * world_size * dtype.size_in_bytes()` bytes.
-    pub async unsafe fn allgather(
-        &self,
-        send_ptr: u64,
-        recv_ptr: u64,
-        count: usize,
-        dtype: DataType,
-    ) -> Result<()> {
-        unsafe {
-            crate::collective::hierarchical_allgather(self, send_ptr, recv_ptr, count, dtype).await
-        }
-    }
-
-    /// Hierarchical reduce to a global root rank.
-    ///
-    /// # Safety
-    /// `ptr` must be a valid GPU device pointer for `count * dtype.size_in_bytes()` bytes.
-    pub async unsafe fn reduce(
-        &self,
-        ptr: u64,
-        count: usize,
-        dtype: DataType,
-        op: ReduceOp,
-        root: Rank,
-    ) -> Result<()> {
-        unsafe { crate::collective::hierarchical_reduce(self, ptr, count, dtype, op, root).await }
-    }
-
-    /// Hierarchical reduce-scatter: rank `i` receives the `i`-th chunk.
-    /// `send_ptr` holds the whole reduction afterwards.
-    ///
-    /// # Safety
-    /// - `send_ptr`: `count * world_size * dtype.size_in_bytes()` bytes.
-    /// - `recv_ptr`: `count * dtype.size_in_bytes()` bytes.
-    /// - The two must not overlap.
-    pub async unsafe fn reduce_scatter(
-        &self,
-        send_ptr: u64,
-        recv_ptr: u64,
-        count: usize,
-        dtype: DataType,
-        op: ReduceOp,
-    ) -> Result<()> {
-        unsafe {
-            crate::collective::hierarchical_reduce_scatter(
-                self, send_ptr, recv_ptr, count, dtype, op,
-            )
-            .await
-        }
-    }
-
-    /// Hierarchical barrier.
-    pub async fn barrier(&self) -> Result<()> {
-        crate::collective::hierarchical_barrier(self).await
+    pub(crate) fn require_lead_rail(&self) -> Result<&Communicator> {
+        self.rail
+            .as_ref()
+            .ok_or_else(|| NexarError::InvalidConfig("missing inter-node rail communicator".into()))
     }
 }

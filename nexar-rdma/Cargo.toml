@@ -3,33 +3,31 @@ name = "nexar-rdma"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "RDMA and GPUDirect transport extensions for nexar"
+description = "Pure-Rust RDMA uverbs boundary and BulkAccelerator adapter for Nexar"
 license.workspace = true
 repository.workspace = true
-keywords = ["rdma", "infiniband", "gpudirect", "distributed", "hpc"]
+keywords = ["rdma", "infiniband", "distributed", "hpc"]
 readme = "README.md"
 categories = ["network-programming"]
 
 [dependencies]
-nexar.workspace = true
-libc = "0.2"
-crossbeam-queue.workspace = true
-futures = "0.3"
+bytes.workspace = true
+nexar-cluster.workspace = true
+nexar-core.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
-# Optional: GPUDirect RDMA (GPU memory → NIC directly)
-cudarc = { workspace = true, optional = true }
-
-# libibverbs bindings from the system rdma-core headers (see build.rs).
-# bindgen 0.71 emits opaque structs under libclang 22+. 0.72.1 does not.
-[build-dependencies]
-bindgen = { version = "0.73.2", default-features = false, features = ["runtime", "prettyplease"] }
-pkg-config = "0.3.32"
+[dev-dependencies]
+cyphr-core = { workspace = true, features = ["std"] }
+cyphr-identity = { workspace = true, features = ["std", "pki"] }
+cyphr-keys = { workspace = true, features = ["std"] }
+cyphr-pki = { workspace = true, features = ["std"] }
+nexar-sim.workspace = true
+nexar-transport.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []
-gpudirect = ["dep:cudarc"]
 
-# Intentional opt-out from workspace lints until facade migration.
 [lints]
+workspace = true

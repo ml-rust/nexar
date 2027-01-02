@@ -1,192 +1,278 @@
-use nexar::NexarClient;
-use nexar::types::Rank;
+//! Cluster node topology discovery over a `nexar-cluster` [`Communicator`].
 
-use crate::error::{NcclCommError, Result};
+use std::collections::BTreeMap;
 
-/// Describes the topology of nodes in the cluster from this rank's perspective.
+use bytes::{BufMut, Bytes, BytesMut};
+use nexar_cluster::{Communicator, Rank};
+use nexar_core::{NexarError, Result};
+
+/// Base message tag reserved for topology node-name exchange.
+pub const DEFAULT_TOPOLOGY_TAG_BASE: u64 = 0x4E43_434C_0000_0000;
+
+const TAG_GATHER_OFFSET: u64 = 1;
+const TAG_BROADCAST_OFFSET: u64 = 2;
+
+/// Cluster node grouping as observed by one rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeTopology {
-    /// Hostname of this node.
+    /// Node name reported by this rank.
     pub hostname: String,
-    /// All global ranks on this node, sorted ascending.
+    /// Global ranks assigned to this node, sorted ascending.
     pub local_ranks: Vec<Rank>,
-    /// This rank's index within `local_ranks`.
+    /// Zero-based position of this rank inside `local_ranks`.
     pub local_rank_idx: usize,
-    /// The lead rank for this node (lowest rank on the node).
+    /// Lowest global rank on this node (lead rank for inter-node operations).
     pub lead_rank: Rank,
-    /// One lead rank per node, ordered by node index.
+    /// Lead rank of each node, ordered by node index.
     pub inter_node_leads: Vec<Rank>,
-    /// This node's index among all nodes.
+    /// Zero-based node index within the cluster.
     pub node_idx: usize,
-    /// Total number of nodes.
+    /// Total number of nodes in the cluster.
     pub num_nodes: usize,
-    /// Global ranks of each node, by node index, each sorted ascending. Ranks
-    /// follow the order of joining, so those of a node need not be adjacent.
+    /// Global ranks grouped by node index, ordered ascending within each node.
     pub nodes: Vec<Vec<Rank>>,
 }
 
 impl NodeTopology {
-    /// The topology as `rank` sees it, given the node name of every rank.
+    /// Computes [`NodeTopology`] for `rank` from the ordered slice of node names.
     ///
-    /// Nodes are numbered in the order their first rank appears.
+    /// Nodes are numbered in order of their first appearing rank.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NexarError::InvalidConfig`] if `hostnames` is empty or `rank` is out of bounds.
     pub fn from_hostnames(rank: Rank, hostnames: &[String]) -> Result<Self> {
-        let mut by_host: indexmap::IndexMap<&str, Vec<Rank>> = indexmap::IndexMap::new();
-        for (r, host) in hostnames.iter().enumerate() {
-            by_host.entry(host).or_default().push(r as Rank);
+        if hostnames.is_empty() {
+            return Err(NexarError::InvalidConfig(
+                "topology hostnames must not be empty".into(),
+            ));
         }
-        let nodes: Vec<Vec<Rank>> = by_host.into_values().collect();
-        let (node_idx, local_rank_idx) =
-            locate(&nodes, rank).ok_or_else(|| NcclCommError::Topology {
-                reason: format!("rank {rank} has no node name"),
-            })?;
+        let rank_idx = rank.as_usize()?;
+        let hostname = hostnames.get(rank_idx).cloned().ok_or_else(|| {
+            NexarError::InvalidConfig(format!(
+                "rank {rank} is out of bounds for {} hostnames",
+                hostnames.len()
+            ))
+        })?;
+
+        let mut node_indices: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut nodes: Vec<Vec<Rank>> = Vec::new();
+        for (idx, host) in hostnames.iter().enumerate() {
+            let r =
+                Rank(u32::try_from(idx).map_err(|_| {
+                    NexarError::InvalidConfig("cluster rank count exceeds u32".into())
+                })?);
+            if let Some(&existing) = node_indices.get(host.as_str()) {
+                if let Some(group) = nodes.get_mut(existing) {
+                    group.push(r);
+                }
+            } else {
+                let new_idx = nodes.len();
+                node_indices.insert(host.as_str(), new_idx);
+                nodes.push(vec![r]);
+            }
+        }
+
+        let (node_idx, local_rank_idx) = locate_in(&nodes, rank).ok_or_else(|| {
+            NexarError::InvalidConfig(format!("rank {rank} missing from computed topology"))
+        })?;
+        let local_ranks = nodes
+            .get(node_idx)
+            .cloned()
+            .ok_or_else(|| NexarError::InvalidConfig("node index out of bounds".into()))?;
+        let lead_rank = local_ranks
+            .first()
+            .copied()
+            .ok_or_else(|| NexarError::InvalidConfig("node group must not be empty".into()))?;
+        let mut inter_node_leads = Vec::with_capacity(nodes.len());
+        for group in &nodes {
+            let lead = group
+                .first()
+                .copied()
+                .ok_or_else(|| NexarError::InvalidConfig("node group must not be empty".into()))?;
+            inter_node_leads.push(lead);
+        }
+
         Ok(Self {
-            hostname: hostnames[rank as usize].clone(),
-            local_ranks: nodes[node_idx].clone(),
+            hostname,
+            local_ranks,
             local_rank_idx,
-            lead_rank: nodes[node_idx][0],
-            inter_node_leads: nodes.iter().map(|ranks| ranks[0]).collect(),
+            lead_rank,
+            inter_node_leads,
             node_idx,
             num_nodes: nodes.len(),
             nodes,
         })
     }
 
-    /// The node of a global rank, and its index among the ranks of that node.
+    /// Returns `(node_idx, local_rank_idx)` for `rank`, if present.
+    #[must_use]
     pub fn locate(&self, rank: Rank) -> Option<(usize, usize)> {
-        locate(&self.nodes, rank)
+        locate_in(&self.nodes, rank)
     }
 
-    /// True if every node has as many GPUs.
+    /// Returns `true` when every node contains the same number of ranks.
+    #[must_use]
     pub fn is_uniform(&self) -> bool {
-        self.nodes.iter().all(|n| n.len() == self.local_ranks.len())
+        let expected = self.local_ranks.len();
+        self.nodes.iter().all(|group| group.len() == expected)
     }
 
-    /// True if this rank is the lead for its node.
+    /// Returns `true` when this rank is its node's lead rank.
+    #[must_use]
     pub fn is_lead(&self) -> bool {
-        self.local_ranks[self.local_rank_idx] == self.lead_rank
+        self.local_ranks.get(self.local_rank_idx).copied() == Some(self.lead_rank)
     }
 
-    /// Number of local GPUs on this node.
+    /// Returns the number of local ranks on this node.
+    #[must_use]
     pub fn local_world_size(&self) -> usize {
         self.local_ranks.len()
     }
 
-    /// True if the entire cluster is a single node.
+    /// Returns `true` when all ranks reside on a single node.
+    #[must_use]
     pub fn is_single_node(&self) -> bool {
         self.num_nodes == 1
     }
 }
 
-fn locate(nodes: &[Vec<Rank>], rank: Rank) -> Option<(usize, usize)> {
+fn locate_in(nodes: &[Vec<Rank>], rank: Rank) -> Option<(usize, usize)> {
     nodes
         .iter()
         .enumerate()
         .find_map(|(node, ranks)| Some((node, ranks.iter().position(|&r| r == rank)?)))
 }
 
-/// Max hostname buffer size (256 bytes, null-padded).
-const HOSTNAME_BUF_SIZE: usize = 256;
-
-/// Discover cluster topology by exchanging hostnames via nexar allgather.
-///
-/// All ranks must call this collectively.
-///
-/// # Safety
-/// Uses raw pointer operations for the allgather exchange.
-pub async unsafe fn discover_topology(client: &NexarClient) -> Result<NodeTopology> {
-    let hostname = gethostname::gethostname();
-    unsafe { exchange_node_names(client, &hostname.to_string_lossy()).await }
+fn encode_hostnames(names: &[String]) -> Result<Bytes> {
+    let count = u32::try_from(names.len())
+        .map_err(|_| NexarError::EncodeFailed("hostname count exceeds u32".into()))?;
+    let mut buf = BytesMut::new();
+    buf.put_u32_le(count);
+    for name in names {
+        let raw = name.as_bytes();
+        let len = u32::try_from(raw.len())
+            .map_err(|_| NexarError::EncodeFailed("hostname length exceeds u32".into()))?;
+        buf.put_u32_le(len);
+        buf.put_slice(raw);
+    }
+    Ok(buf.freeze())
 }
 
-/// [`discover_topology`] with `node_name` in place of the hostname.
-///
-/// # Safety
-/// Uses raw pointer operations for the allgather exchange.
-pub(crate) async unsafe fn exchange_node_names(
-    client: &NexarClient,
-    node_name: &str,
-) -> Result<NodeTopology> {
-    let world = client.world_size() as usize;
-    // Pad hostname to fixed-size buffer.
-    let mut send_buf = [0u8; HOSTNAME_BUF_SIZE];
-    let hostname_bytes = node_name.as_bytes();
-    let copy_len = hostname_bytes.len().min(HOSTNAME_BUF_SIZE);
-    send_buf[..copy_len].copy_from_slice(&hostname_bytes[..copy_len]);
-
-    // Allgather hostnames from all ranks.
-    let mut recv_buf = vec![0u8; HOSTNAME_BUF_SIZE * world];
-
-    unsafe {
-        client
-            .all_gather(
-                send_buf.as_ptr() as u64,
-                recv_buf.as_mut_ptr() as u64,
-                HOSTNAME_BUF_SIZE,
-                nexar::types::DataType::U8,
-            )
-            .await
-            .map_err(NcclCommError::Nexar)?;
+fn decode_hostnames(raw: &[u8]) -> Result<Vec<String>> {
+    let (count_bytes, mut rest) = raw
+        .split_at_checked(4)
+        .ok_or_else(|| NexarError::DecodeFailed("topology table truncated before count".into()))?;
+    let count_arr: [u8; 4] = count_bytes
+        .try_into()
+        .map_err(|_| NexarError::DecodeFailed("invalid topology count width".into()))?;
+    let count = usize::try_from(u32::from_le_bytes(count_arr))
+        .map_err(|_| NexarError::DecodeFailed("topology count does not fit in usize".into()))?;
+    let mut names = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let (len_bytes, after_len) = rest.split_at_checked(4).ok_or_else(|| {
+            NexarError::DecodeFailed("topology table truncated before entry length".into())
+        })?;
+        let len_arr: [u8; 4] = len_bytes
+            .try_into()
+            .map_err(|_| NexarError::DecodeFailed("invalid hostname length width".into()))?;
+        let len = usize::try_from(u32::from_le_bytes(len_arr)).map_err(|_| {
+            NexarError::DecodeFailed("hostname length does not fit in usize".into())
+        })?;
+        let (entry_bytes, tail) = after_len.split_at_checked(len).ok_or_else(|| {
+            NexarError::DecodeFailed("topology table truncated inside hostname".into())
+        })?;
+        let name = std::str::from_utf8(entry_bytes)
+            .map_err(|err| NexarError::DecodeFailed(format!("invalid UTF-8 hostname: {err}")))?;
+        names.push(name.to_owned());
+        rest = tail;
     }
+    if !rest.is_empty() {
+        return Err(NexarError::DecodeFailed(
+            "topology table contains trailing bytes".into(),
+        ));
+    }
+    Ok(names)
+}
 
-    let names: Vec<String> = recv_buf
-        .as_chunks::<HOSTNAME_BUF_SIZE>()
-        .0
-        .iter()
-        .map(|name| {
-            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-            String::from_utf8_lossy(&name[..end]).into_owned()
-        })
-        .collect();
-    NodeTopology::from_hostnames(client.rank(), &names)
+/// Discovers cluster [`NodeTopology`] by exchanging caller-supplied `node_name` values on `comm`.
+///
+/// Every rank must call this collectively.
+///
+/// # Errors
+///
+/// Returns config, encode, decode, closed, or communicator transport errors.
+pub async fn discover_topology(comm: &Communicator, node_name: &str) -> Result<NodeTopology> {
+    let my_rank = comm.rank();
+    let world_size = comm.world_size();
+    let tag_gather = DEFAULT_TOPOLOGY_TAG_BASE + TAG_GATHER_OFFSET;
+    let tag_bcast = DEFAULT_TOPOLOGY_TAG_BASE + TAG_BROADCAST_OFFSET;
+
+    let names = if my_rank.is_root() {
+        let mut collected = Vec::with_capacity(usize::try_from(world_size).unwrap_or(0));
+        collected.push(node_name.to_owned());
+        for raw_peer in 1..world_size {
+            let incoming = comm.recv(Rank(raw_peer), tag_gather).await?;
+            let peer_name = std::str::from_utf8(&incoming).map_err(|err| {
+                NexarError::DecodeFailed(format!(
+                    "invalid UTF-8 node name from rank {raw_peer}: {err}"
+                ))
+            })?;
+            collected.push(peer_name.to_owned());
+        }
+        let table = encode_hostnames(&collected)?;
+        for raw_peer in 1..world_size {
+            comm.send(Rank(raw_peer), tag_bcast, table.clone()).await?;
+        }
+        collected
+    } else {
+        comm.send(
+            Rank::ROOT,
+            tag_gather,
+            Bytes::copy_from_slice(node_name.as_bytes()),
+        )
+        .await?;
+        let table = comm.recv(Rank::ROOT, tag_bcast).await?;
+        decode_hostnames(&table)?
+    };
+
+    NodeTopology::from_hostnames(my_rank, &names)
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_node_topology_is_lead() {
-        let topo = NodeTopology {
-            hostname: "node0".into(),
-            local_ranks: vec![0, 1, 2, 3],
-            local_rank_idx: 0,
-            lead_rank: 0,
-            inter_node_leads: vec![0, 4],
-            node_idx: 0,
-            num_nodes: 2,
-            nodes: Vec::new(),
-        };
-        assert!(topo.is_lead());
-        assert!(!topo.is_single_node());
-        assert_eq!(topo.local_world_size(), 4);
+    fn from_hostnames_groups_non_contiguous_ranks() {
+        let names = vec![
+            "node-a".to_owned(),
+            "node-b".to_owned(),
+            "node-a".to_owned(),
+            "node-b".to_owned(),
+        ];
+        let t2 = NodeTopology::from_hostnames(Rank(2), &names).unwrap();
+        assert_eq!(t2.node_idx, 0);
+        assert_eq!(t2.local_ranks, vec![Rank(0), Rank(2)]);
+        assert_eq!(t2.local_rank_idx, 1);
+        assert_eq!(t2.lead_rank, Rank(0));
+        assert_eq!(t2.inter_node_leads, vec![Rank(0), Rank(1)]);
+        assert!(!t2.is_lead());
+        assert!(!t2.is_single_node());
+        assert!(t2.is_uniform());
+        assert_eq!(t2.locate(Rank(3)), Some((1, 1)));
     }
 
     #[test]
-    fn test_node_topology_non_lead() {
-        let topo = NodeTopology {
-            hostname: "node0".into(),
-            local_ranks: vec![0, 1, 2, 3],
-            local_rank_idx: 2,
-            lead_rank: 0,
-            inter_node_leads: vec![0, 4],
-            node_idx: 0,
-            num_nodes: 2,
-            nodes: Vec::new(),
-        };
-        assert!(!topo.is_lead());
-    }
+    fn hostname_table_roundtrip_and_errors() {
+        let names = vec!["alpha".to_owned(), "beta".to_owned(), "alpha".to_owned()];
+        let encoded = encode_hostnames(&names).unwrap();
+        assert_eq!(decode_hostnames(&encoded).unwrap(), names);
+        assert!(decode_hostnames(&encoded[..3]).is_err());
 
-    #[test]
-    fn test_single_node() {
-        let topo = NodeTopology {
-            hostname: "node0".into(),
-            local_ranks: vec![0, 1],
-            local_rank_idx: 0,
-            lead_rank: 0,
-            inter_node_leads: vec![0],
-            node_idx: 0,
-            num_nodes: 1,
-            nodes: Vec::new(),
-        };
-        assert!(topo.is_single_node());
+        let mut with_trailing = encoded.to_vec();
+        with_trailing.push(0);
+        assert!(decode_hostnames(&with_trailing).is_err());
     }
 }

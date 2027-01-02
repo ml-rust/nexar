@@ -1,50 +1,20 @@
-//! RDMA and GPUDirect transport extensions for nexar.
-//!
-//! This crate provides InfiniBand/RoCE kernel-bypass transport as an extension
-//! to nexar's QUIC-based communication. It uses the extension slot on
-//! `PeerConnection` to attach RDMA state without requiring any `#[cfg]` flags
-//! in the core nexar crate.
-//!
-//! # Features
-//!
-//! - **default** — RDMA transport via ibverbs (InfiniBand/RoCE)
-//! - **gpudirect** — GPUDirect RDMA: NIC reads/writes GPU memory directly
-//!
-//! # Usage
-//!
-//! ```ignore
-//! use nexar_rdma::ext::PeerConnectionRdmaExt;
-//!
-//! // After bootstrap, each rank calls establish_rdma_mesh:
-//! nexar_rdma::bootstrap::establish_rdma_mesh(&client).await?;
-//!
-//! // Send via RDMA with QUIC fallback:
-//! peer.send_raw_rdma(data).await?;
-//!
-//! // After the last transfer, every rank shuts down. `shutdown` takes the
-//! // client by value: drop every `Arc<NexarClient>` clone first, then use
-//! // `Arc::into_inner`.
-//! client.shutdown().await?;
-//! ```
+//! Pure-Rust Linux `uverbs` discovery boundary and typed [`nexar_core::BulkAccelerator`] adapter for RDMA.
 
+#![forbid(unsafe_code)]
+
+pub mod accelerator;
 pub mod bootstrap;
-pub mod client_ext;
-#[cfg(feature = "gpudirect")]
-pub mod cuda_adapter;
-pub mod ext;
-#[cfg(feature = "gpudirect")]
-pub mod gpudirect;
-mod ibverbs_sys;
-pub mod rdma;
+pub mod device;
+pub mod mock;
+pub mod state;
+pub mod uverbs;
 
-#[cfg(feature = "gpudirect")]
-pub use cuda_adapter::CudaAdapter;
-pub use ext::PeerConnectionRdmaExt;
-pub use rdma::{RdmaConnection, RdmaContext, RdmaEndpoint, RdmaMemoryPool, RdmaMr};
-
-#[cfg(feature = "gpudirect")]
-pub use client_ext::NexarClientRdmaExt;
-#[cfg(feature = "gpudirect")]
-pub use ext::PeerConnectionGpuDirectExt;
-#[cfg(feature = "gpudirect")]
-pub use gpudirect::{GpuDirectContext, GpuDirectPool, GpuDirectQp, GpuMr};
+pub use accelerator::RdmaBulkAccelerator;
+pub use bootstrap::{DEFAULT_RDMA_BOOTSTRAP_TAG_BASE, RdmaMeshConfig, establish_rdma_mesh};
+pub use device::{PortInfo, QpHandle, RdmaDevice};
+pub use mock::{LoopbackRdmaDevice, loopback_pair};
+pub use state::{
+    CqEntry, CqStatus, MrHandle, QpState, RDMA_ENDPOINT_MAGIC, RDMA_ENDPOINT_VERSION,
+    RDMA_ENDPOINT_WIRE_LEN, RdmaEndpointInfo,
+};
+pub use uverbs::{UverbsDevice, UverbsDeviceInfo, discover_devices};

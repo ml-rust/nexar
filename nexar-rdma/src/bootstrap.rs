@@ -1,344 +1,178 @@
-//! RDMA and GPUDirect mesh establishment.
-//!
-//! Two variants:
-//! - `establish_rdma_mesh` / `establish_gpudirect_mesh`: multi-node, exchanges
-//!   endpoint info over QUIC via `NexarClient::send_bytes()`/`recv_bytes()`.
-//! - `establish_rdma_mesh_local` / `establish_gpudirect_mesh_local`: in-process,
-//!   for tests where all clients share a process.
+//! RDMA mesh bootstrap exchanging [`RdmaEndpointInfo`] over a [`Communicator`].
 
-use crate::ext::PeerConnectionRdmaExt;
-use crate::rdma::{RdmaContext, RdmaEndpoint, RdmaMemoryPool};
-use nexar::NexarClient;
-use nexar::error::Result;
 use std::sync::Arc;
 
-/// Establish RDMA connections to all peers via QUIC endpoint exchange.
-///
-/// Called collectively by all ranks. Uses QUIC send/recv to exchange QP endpoint
-/// data, then completes the RDMA handshake.
-///
-/// Lower-ranked peer sends first to avoid deadlock.
-pub async fn establish_rdma_mesh(client: &NexarClient) -> Result<()> {
-    let ctx: Arc<RdmaContext> = match RdmaContext::new(None) {
-        Ok(ctx) => Arc::new(ctx),
-        Err(e) => {
-            tracing::warn!("RDMA not available, using QUIC-only transport: {e}");
-            return Ok(());
+use nexar_cluster::{Communicator, Rank};
+use nexar_core::{NexarError, Result};
+use tracing::debug;
+
+use crate::accelerator::RdmaBulkAccelerator;
+use crate::device::RdmaDevice;
+use crate::state::{MrHandle, QpState, RdmaEndpointInfo};
+
+/// Default base message tag reserved for RDMA endpoint exchange.
+pub const DEFAULT_RDMA_BOOTSTRAP_TAG_BASE: u64 = 0x5244_4D41_0000_0000;
+
+const DEFAULT_PORT_NUM: u8 = 1;
+const DEFAULT_MAX_MSG_BYTES: usize = 1024 * 1024;
+const PSN_MASK_24_BIT: u32 = 0x00FF_FFFF;
+
+/// Configuration governing [`establish_rdma_mesh`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RdmaMeshConfig {
+    /// One-based RDMA port number to query on each device.
+    pub port_num: u8,
+    /// Maximum bulk transfer size in bytes (sizes registered send/recv regions).
+    pub max_msg_bytes: usize,
+    /// Message tag used for point-to-point endpoint descriptor exchange.
+    pub tag_base: u64,
+}
+
+impl Default for RdmaMeshConfig {
+    fn default() -> Self {
+        Self {
+            port_num: DEFAULT_PORT_NUM,
+            max_msg_bytes: DEFAULT_MAX_MSG_BYTES,
+            tag_base: DEFAULT_RDMA_BOOTSTRAP_TAG_BASE,
         }
-    };
+    }
+}
 
-    let pool = match RdmaMemoryPool::new(&ctx, 16, 4 * 1024 * 1024) {
-        Ok(pool) => pool,
-        Err(e) => {
-            tracing::warn!("RDMA memory pool creation failed: {e}");
-            return Ok(());
+impl RdmaMeshConfig {
+    /// Validates mesh bootstrap parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NexarError::InvalidConfig`] when `port_num == 0` or `max_msg_bytes == 0`.
+    pub fn validate(&self) -> Result<()> {
+        if self.port_num == 0 {
+            return Err(NexarError::InvalidConfig(
+                "RdmaMeshConfig port_num must be greater than zero".into(),
+            ));
         }
-    };
+        if self.max_msg_bytes == 0 {
+            return Err(NexarError::InvalidConfig(
+                "RdmaMeshConfig max_msg_bytes must be greater than zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
-    let my_rank = client.rank();
-    let world = client.world_size();
+struct BootstrapGuard<D: RdmaDevice> {
+    device: Arc<D>,
+    send_mr: Option<MrHandle>,
+    recv_mr: Option<MrHandle>,
+    armed: bool,
+}
 
-    // Connect to each peer in sorted order.
-    for peer_rank in 0..world {
-        if peer_rank == my_rank {
+impl<D: RdmaDevice> BootstrapGuard<D> {
+    fn new(device: Arc<D>) -> Self {
+        Self {
+            device,
+            send_mr: None,
+            recv_mr: None,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<D: RdmaDevice> Drop for BootstrapGuard<D> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(mr) = self.send_mr.take() {
+            let _ = self.device.deregister_mr(mr);
+        }
+        if let Some(mr) = self.recv_mr.take() {
+            let _ = self.device.deregister_mr(mr);
+        }
+        let _ = self.device.shutdown();
+    }
+}
+
+/// Establishes per-peer RDMA Queue Pairs and attaches typed [`RdmaBulkAccelerator`] handles.
+///
+/// Every rank calls this collectively on `comm`. Endpoint metadata is exchanged in ascending
+/// peer rank order with lower-rank-first send ordering to prevent deadlocks. If setup fails or
+/// is cancelled before attachment, registered memory regions are deregistered and the device
+/// handle is shut down.
+///
+/// Returns the number of peer accelerators attached on this rank.
+///
+/// # Errors
+///
+/// Returns config, decode, device, closed, or communicator transport errors.
+pub async fn establish_rdma_mesh<D, F>(
+    comm: &Communicator,
+    config: RdmaMeshConfig,
+    mut make_device: F,
+) -> Result<usize>
+where
+    D: RdmaDevice + 'static,
+    F: FnMut(Rank) -> Result<Arc<D>>,
+{
+    config.validate()?;
+    let my_rank = comm.rank();
+    let world_size = comm.world_size();
+    let mut attached = 0usize;
+
+    for raw_peer in 0..world_size {
+        let peer = Rank(raw_peer);
+        if peer == my_rank {
             continue;
         }
+        let device = make_device(peer)?;
+        let mut guard = BootstrapGuard::new(Arc::clone(&device));
+        let port = device.query_port(config.port_num)?;
+        let send_mr = device.register_mr(config.max_msg_bytes)?;
+        guard.send_mr = Some(send_mr);
+        let recv_mr = device.register_mr(config.max_msg_bytes)?;
+        guard.recv_mr = Some(recv_mr);
+        let qp = device.create_qp()?;
+        let _ = device.transition_qp(qp, QpState::Init, None)?;
 
-        let prepared = match ctx.prepare_connection(peer_rank) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!("RDMA prepare for {my_rank}->{peer_rank} failed: {e}");
-                continue;
-            }
+        let local_info = RdmaEndpointInfo {
+            qp_num: qp.qp_num,
+            lid: port.lid,
+            gid: port.gid,
+            psn: my_rank.get().wrapping_mul(17).wrapping_add(1) & PSN_MASK_24_BIT,
+            rkey: recv_mr.rkey,
+            vaddr: recv_mr.id,
+            mtu: port.mtu,
         };
+        let encoded = local_info.encode();
 
-        let local_ep = prepared.endpoint();
-        let local_bytes = local_ep.to_bytes();
-
-        // Lower rank sends first to avoid deadlock.
-        let remote_bytes = if my_rank < peer_rank {
-            client.send_bytes(peer_rank, &local_bytes).await?;
-            let buf = client.recv_bytes(peer_rank).await?;
-            buf.to_vec()
+        let remote_bytes = if my_rank < peer {
+            comm.send(peer, config.tag_base, encoded).await?;
+            comm.recv(peer, config.tag_base).await?
         } else {
-            let buf = client.recv_bytes(peer_rank).await?;
-            client.send_bytes(peer_rank, &local_bytes).await?;
-            buf.to_vec()
+            let incoming = comm.recv(peer, config.tag_base).await?;
+            comm.send(peer, config.tag_base, encoded).await?;
+            incoming
         };
+        let remote_info = RdmaEndpointInfo::decode(&remote_bytes)?;
 
-        let remote_ep = RdmaEndpoint::from_bytes(remote_bytes[..22].try_into().map_err(|_| {
-            nexar::NexarError::DecodeFailed(format!(
-                "RDMA endpoint too short: {} bytes",
-                remote_bytes.len()
-            ))
-        })?);
+        let _ = device.transition_qp(qp, QpState::Rtr, Some(&remote_info))?;
+        let _ = device.transition_qp(qp, QpState::Rts, Some(&remote_info))?;
 
-        let rdma_conn = match prepared.complete(remote_ep) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("RDMA handshake {my_rank}->{peer_rank} failed: {e}");
-                continue;
-            }
-        };
-
-        if let Ok(peer) = client.peer(peer_rank) {
-            peer.set_rdma(rdma_conn, Arc::clone(&pool));
-        }
+        let accel = Arc::new(RdmaBulkAccelerator::new(
+            device,
+            qp,
+            send_mr,
+            recv_mr,
+            config.max_msg_bytes,
+        )?);
+        comm.attach_accelerator(peer, accel)?;
+        guard.disarm();
+        attached = attached.saturating_add(1);
+        debug!(rank = %my_rank, peer = %peer, "attached RDMA bulk accelerator");
     }
 
-    tracing::info!("RDMA mesh established for rank {my_rank}");
-    Ok(())
-}
-
-/// In-process RDMA mesh establishment for testing (no network exchange needed).
-///
-/// Takes all clients and connects them pairwise by directly exchanging endpoints
-/// in memory.
-pub async fn establish_rdma_mesh_local(clients: &[NexarClient]) {
-    let ctx: Arc<RdmaContext> = match RdmaContext::new(None) {
-        Ok(ctx) => Arc::new(ctx),
-        Err(e) => {
-            tracing::warn!("RDMA not available, using QUIC-only transport: {e}");
-            return;
-        }
-    };
-
-    let pool = match RdmaMemoryPool::new(&ctx, 16, 4 * 1024 * 1024) {
-        Ok(pool) => pool,
-        Err(e) => {
-            tracing::warn!("RDMA memory pool creation failed: {e}");
-            return;
-        }
-    };
-
-    let n = clients.len();
-    if n < 2 {
-        return;
-    }
-
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let rank_i = clients[i].rank();
-            let rank_j = clients[j].rank();
-
-            let prepared_i = match ctx.prepare_connection(rank_j) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("RDMA prepare for {rank_i}->{rank_j} failed: {e}");
-                    continue;
-                }
-            };
-            let prepared_j = match ctx.prepare_connection(rank_i) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("RDMA prepare for {rank_j}->{rank_i} failed: {e}");
-                    continue;
-                }
-            };
-
-            let ep_i = prepared_i.endpoint();
-            let ep_j = prepared_j.endpoint();
-
-            let rdma_i = match prepared_i.complete(ep_j) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!("RDMA handshake {rank_i}->{rank_j} failed: {e}");
-                    continue;
-                }
-            };
-            let rdma_j = match prepared_j.complete(ep_i) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!("RDMA handshake {rank_j}->{rank_i} failed: {e}");
-                    continue;
-                }
-            };
-
-            if let Ok(peer) = clients[i].peer(rank_j) {
-                peer.set_rdma(rdma_i, Arc::clone(&pool));
-            }
-            if let Ok(peer) = clients[j].peer(rank_i) {
-                peer.set_rdma(rdma_j, Arc::clone(&pool));
-            }
-        }
-    }
-
-    tracing::info!("RDMA mesh established for {} nodes", n);
-}
-
-/// Establish GPUDirect RDMA connections to all peers via QUIC endpoint exchange.
-///
-/// Called collectively by all ranks. Lower-ranked peer sends first.
-#[cfg(feature = "gpudirect")]
-pub async fn establish_gpudirect_mesh(client: &NexarClient) -> Result<()> {
-    use crate::ext::PeerConnectionGpuDirectExt;
-    use crate::gpudirect::{GpuDirectContext, GpuDirectEndpoint, GpuDirectPool};
-
-    let ctx = match GpuDirectContext::new(None) {
-        Ok(ctx) => Arc::new(ctx),
-        Err(e) => {
-            tracing::warn!("GPUDirect not available: {e}");
-            return Ok(());
-        }
-    };
-
-    let my_rank = client.rank();
-    let world = client.world_size();
-
-    for peer_rank in 0..world {
-        if peer_rank == my_rank {
-            continue;
-        }
-
-        let prepared = match ctx.prepare_qp() {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!("GPUDirect QP prepare for {my_rank}->{peer_rank} failed: {e}");
-                continue;
-            }
-        };
-
-        let local_ep = prepared.endpoint();
-        let local_bytes = local_ep.to_bytes();
-
-        let remote_bytes = if my_rank < peer_rank {
-            client.send_bytes(peer_rank, &local_bytes).await?;
-            let buf = client.recv_bytes(peer_rank).await?;
-            buf.to_vec()
-        } else {
-            let buf = client.recv_bytes(peer_rank).await?;
-            client.send_bytes(peer_rank, &local_bytes).await?;
-            buf.to_vec()
-        };
-
-        let remote_ep =
-            GpuDirectEndpoint::from_bytes(remote_bytes[..20].try_into().map_err(|_| {
-                nexar::NexarError::DecodeFailed(format!(
-                    "GPUDirect endpoint too short: {} bytes",
-                    remote_bytes.len()
-                ))
-            })?);
-
-        let qp = match prepared.complete(remote_ep) {
-            Ok(qp) => qp,
-            Err(e) => {
-                tracing::warn!("GPUDirect handshake {my_rank}->{peer_rank} failed: {e}");
-                continue;
-            }
-        };
-
-        let empty_pool = Arc::new(GpuDirectPool::empty(Arc::clone(&ctx)));
-        if let Ok(peer) = client.peer(peer_rank) {
-            peer.set_gpudirect(qp, empty_pool);
-        }
-    }
-
-    tracing::info!("GPUDirect RDMA mesh established for rank {my_rank}");
-    Ok(())
-}
-
-/// In-process GPUDirect mesh establishment for testing.
-#[cfg(feature = "gpudirect")]
-pub fn establish_gpudirect_mesh_local(clients: &[NexarClient]) {
-    use crate::ext::PeerConnectionGpuDirectExt;
-    use crate::gpudirect::{GpuDirectContext, GpuDirectPool};
-
-    let n = clients.len();
-    if n < 2 {
-        return;
-    }
-
-    let ctx = match GpuDirectContext::new(None) {
-        Ok(ctx) => Arc::new(ctx),
-        Err(e) => {
-            tracing::warn!("GPUDirect not available: {e}");
-            return;
-        }
-    };
-
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let rank_i = clients[i].rank();
-            let rank_j = clients[j].rank();
-
-            let prepared_i = match ctx.prepare_qp() {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("GPUDirect QP prepare for {rank_i}->{rank_j} failed: {e}");
-                    continue;
-                }
-            };
-            let prepared_j = match ctx.prepare_qp() {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("GPUDirect QP prepare for {rank_j}->{rank_i} failed: {e}");
-                    continue;
-                }
-            };
-
-            let ep_i = prepared_i.endpoint();
-            let ep_j = prepared_j.endpoint();
-
-            let qp_i = match prepared_i.complete(ep_j) {
-                Ok(qp) => qp,
-                Err(e) => {
-                    tracing::warn!("GPUDirect handshake {rank_i}->{rank_j} failed: {e}");
-                    continue;
-                }
-            };
-            let qp_j = match prepared_j.complete(ep_i) {
-                Ok(qp) => qp,
-                Err(e) => {
-                    tracing::warn!("GPUDirect handshake {rank_j}->{rank_i} failed: {e}");
-                    continue;
-                }
-            };
-
-            let empty_pool_i = Arc::new(GpuDirectPool::empty(Arc::clone(&ctx)));
-            let empty_pool_j = Arc::new(GpuDirectPool::empty(Arc::clone(&ctx)));
-
-            if let Ok(peer) = clients[i].peer(rank_j) {
-                peer.set_gpudirect(qp_i, empty_pool_i);
-            }
-            if let Ok(peer) = clients[j].peer(rank_i) {
-                peer.set_gpudirect(qp_j, empty_pool_j);
-            }
-        }
-    }
-
-    tracing::info!("GPUDirect RDMA mesh established for {n} nodes");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_rdma_endpoint_roundtrip() {
-        let gid = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let ep = RdmaEndpoint {
-            qp_num: 0x12345678,
-            lid: 0xABCD,
-            gid,
-        };
-        let bytes = ep.to_bytes();
-        let ep2 = RdmaEndpoint::from_bytes(&bytes);
-        assert_eq!(ep2.qp_num, ep.qp_num);
-        assert_eq!(ep2.lid, ep.lid);
-        assert_eq!(ep2.gid, ep.gid);
-    }
-
-    #[test]
-    fn test_rdma_endpoint_roundtrip_zeros() {
-        let ep = RdmaEndpoint {
-            qp_num: 42,
-            lid: 7,
-            gid: [0; 16],
-        };
-        let bytes = ep.to_bytes();
-        let ep2 = RdmaEndpoint::from_bytes(&bytes);
-        assert_eq!(ep2.qp_num, 42);
-        assert_eq!(ep2.lid, 7);
-        assert_eq!(ep2.gid, [0; 16]);
-    }
+    Ok(attached)
 }
