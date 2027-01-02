@@ -3,6 +3,7 @@
 #![cfg_attr(not(all(feature = "ipc", unix)), forbid(unsafe_code))]
 #![cfg_attr(all(feature = "ipc", unix), deny(unsafe_code))]
 
+pub mod auto;
 #[cfg(feature = "http-tunnel")]
 pub mod h2;
 #[cfg(feature = "ipc")]
@@ -13,6 +14,7 @@ pub mod quic;
 pub mod tcp;
 pub mod tls;
 
+pub use auto::{AutoEndpoint, AutoTransport, AutoTransportConfig};
 #[cfg(feature = "http-tunnel")]
 pub use h2::{Http2TunnelEndpoint, Http2TunnelTransport, HttpProxyConfig, ProxyAuth};
 #[cfg(feature = "ipc")]
