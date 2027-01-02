@@ -30,3 +30,6 @@ pkg-config = "0.3.32"
 [features]
 default = []
 gpudirect = ["dep:cudarc"]
+
+# Intentional opt-out from workspace lints until facade migration.
+[lints]

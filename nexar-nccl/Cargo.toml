@@ -21,3 +21,6 @@ indexmap.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+
+# Intentional opt-out from workspace lints until facade migration.
+[lints]

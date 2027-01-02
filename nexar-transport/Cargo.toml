@@ -1,0 +1,11 @@
+[package]
+name = "nexar-transport"
+description = "Encrypted QUIC and TLS transport layer for Nexar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

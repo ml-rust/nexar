@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "nexar"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "crossbeam-queue",
@@ -661,8 +661,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexar-cluster"
+version = "0.4.0"
+
+[[package]]
+name = "nexar-core"
+version = "0.4.0"
+
+[[package]]
 name = "nexar-nccl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cudarc",
  "gethostname",
@@ -675,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "nexar-rdma"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bindgen",
  "crossbeam-queue",
@@ -687,6 +695,18 @@ dependencies = [
  "tokio",
  "tracing",
 ]
+
+[[package]]
+name = "nexar-session"
+version = "0.4.0"
+
+[[package]]
+name = "nexar-sim"
+version = "0.4.0"
+
+[[package]]
+name = "nexar-transport"
+version = "0.4.0"
 
 [[package]]
 name = "nom"
