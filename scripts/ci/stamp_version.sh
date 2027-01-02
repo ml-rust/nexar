@@ -26,7 +26,7 @@ fi
 
 perl -i -pe 'if (/^\[/) { $in = /^\[workspace\.package\]/ } if ($in && !$done && s/^version = ".*"/version = "'"$VERSION"'"/) { $done = 1 }' Cargo.toml
 
-# A prerelease satisfies no caret requirement, so the path dependency pins exactly.
-perl -i -pe 's/^(nexar = \{ version = )"[^"]*"/$1"='"$VERSION"'"/' Cargo.toml
+# A prerelease satisfies no caret requirement, so internal path dependencies pin exactly.
+perl -i -pe 'if (/^\[/) { $in = /^\[workspace\.dependencies\]/ } if ($in) { s/^(nexar(?:-[a-z0-9_-]+)? = \{ version = )"[^"]*"(, path = ")/$1"='"$VERSION"'"$2/ }' Cargo.toml
 
 echo "Stamped workspace: $CURRENT -> $VERSION"
