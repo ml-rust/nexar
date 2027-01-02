@@ -1,11 +1,12 @@
 [package]
 name = "nexar-session"
-description = "Session state, framing, and collective operation primitives for Nexar"
+description = "Authenticated sessions, storm-protected hubs, 4-mode RPC, BLAKE3 verified streaming, and relay routing for Nexar"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../README.md"
 
 [features]
 default = ["codec-json", "codec-postcard", "codec-rkyv", "compress-lz4", "compress-zstd"]

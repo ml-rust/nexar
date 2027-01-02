@@ -2,10 +2,10 @@
 
 # nexar
 
-<h3>Distributed runtime for Rust. QUIC transport and 11 collectives, with no MPI.</h3>
+<h3>Pure-Rust encrypted transport, sessions, RPC, verified streaming, and distributed collectives.</h3>
 
 <p>
-Replaces MPI for inter-node communication. Point-to-point messages, collectives, and RPC run over QUIC without `mpirun` or an MPI library.
+Built on <code>cyphr 0.1.1</code> with post-quantum hybrid TLS 1.3 and QUIC. Zero C/C++ crypto or compression dependencies in <code>nexar --features full</code>.
 </p>
 
 <p>
@@ -13,24 +13,18 @@ Replaces MPI for inter-node communication. Point-to-point messages, collectives,
   ·
   <a href="https://crates.io/crates/nexar"><strong>Crate</strong></a>
   ·
-  <a href="#collectives"><strong>Collectives</strong></a>
+  <a href="#workspace"><strong>Workspace</strong></a>
   ·
-  <a href="#architecture"><strong>Architecture</strong></a>
+  <a href="#transports"><strong>Transports</strong></a>
   ·
-  <a href="#quick-start"><strong>Example</strong></a>
+  <a href="#quick-start"><strong>Quick Start</strong></a>
   ·
-  <a href="CONTRIBUTING.md"><strong>Contributing</strong></a>
+  <a href="#benchmarks"><strong>Benchmarks</strong></a>
 </p>
 
 <p>
-  <a href="https://discord.gg/jBhFk9kHPg">
-    <img src="https://img.shields.io/discord/1453357769720594543?label=Discord&logo=discord&logoColor=white&color=5865F2" alt="Join the Discord">
-  </a>
-</p>
-
-<p>
-  <a href="https://github.com/ml-rust/nexar/actions/workflows/ci.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/ml-rust/nexar/ci.yml?branch=main&label=ci" alt="CI status">
+  <a href="https://github.com/mata-my/nexar/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/mata-my/nexar/ci.yml?branch=main&label=ci" alt="CI status">
   </a>
   <a href="https://crates.io/crates/nexar">
     <img src="https://img.shields.io/crates/v/nexar" alt="crates.io">
@@ -41,270 +35,227 @@ Replaces MPI for inter-node communication. Point-to-point messages, collectives,
   <a href="LICENSE">
     <img src="https://img.shields.io/crates/l/nexar" alt="License">
   </a>
-  <a href="https://github.com/ml-rust/nexar/stargazers">
-    <img src="https://img.shields.io/github/stars/ml-rust/nexar?style=social" alt="GitHub stars">
-  </a>
 </p>
 
 </div>
 
-nexar handles the network layer for distributed Rust programs. It provides point-to-point transfers, collectives, elastic membership, and fault recovery. Workers find each other through a seed node and form a direct peer-to-peer mesh.
+Nexar `0.4.0` is a clean-slate Rust distributed networking stack (edition `2024`, MSRV `1.95`). It serves two workloads from one layered workspace:
 
-- **Language:** the core `nexar` crate is Rust. It builds on `quinn` (QUIC), `rustls`, `rkyv`, and `tokio`. Only `ring`, a dependency of `rustls`, builds bundled C and assembly. There is no Python API.
-- **Data types:** `F32`, `F64`, `F16`, `BF16`, `I8`, `I32`, `I64`, `U8`, `U32`, `U64`. Reductions: `Sum`, `Prod`, `Min`, `Max`.
-- **Hardware:** the core crate moves host memory with `CpuAdapter`. `nexar-rdma` adds InfiniBand and RoCE through `libibverbs`, and GPU memory through GPUDirect. `nexar-nccl` uses NCCL inside a node and nexar between nodes.
-- **Used by:** `boostr` for distributed inference, behind its `distributed` feature.
+- **Fleet communication (`fleet`, default):** persistent mTLS sessions, storm-protected hubs, 4-mode async RPC, BLAKE3 Merkle-verified streaming, and topic-routed relay with artifact caching.
+- **Cluster collectives (`cluster`, opt-in):** seed-coordinated peer meshes, 11 collective operations, SIMD reductions, gradient compression, fault recovery, and elastic join/leave.
 
-### Not supported yet
+Zero C/C++ crypto or compression crates are linked under `nexar --features full`. The repository lives at [github.com/mata-my/nexar](https://github.com/mata-my/nexar).
 
-- Python bindings.
-- GPU adapters other than `CudaAdapter` (NVIDIA, in `nexar-rdma`). The repository has no ROCm or Intel adapter.
-- GPU collectives without NCCL. `nexar-nccl` requires NCCL and CUDA.
+## Workspace
 
-## Quick Start
+| Crate | Purpose | Publish |
+| --- | --- | --- |
+| `nexar-core` | Pure types, wire constants, identity claims, capability negotiation, and transport traits | yes |
+| `nexar-transport` | Encrypted QUIC, TCP+TLS, HTTP/2 tunnel, local IPC, and Happy Eyeballs transports | yes |
+| `nexar-session` | `Session`, `SessionHub`, `SessionClient`, 4-mode RPC, `VerifiedStream`, `RelayRouter`, and `ArtifactCache` | yes |
+| `nexar-cluster` | Discovery, topology, 11 collectives, SIMD reductions, TopK/RandomK, recovery, and elastic membership | yes |
+| `nexar-rdma` | Pure-Rust Linux `uverbs` discovery boundary and `RdmaBulkAccelerator` adapter | yes |
+| `nexar-nccl` | Hierarchical GPU communicator combining an intra-node backend with `nexar-cluster` | yes |
+| `nexar` | Thin umbrella facade exposing feature-gated profiles | yes |
+| `nexar-sim` | Deterministic in-memory simulation network for tests and benchmarks | no |
 
-Add the crates to your project:
+## Transports
+
+| Transport | Wire / Medium | Notes |
+| --- | --- | --- |
+| `QuicTransport` | QUIC over UDP (`quinn` + `cyphr-quic`) | Native multiplexed streams, datagrams, and PQ-hybrid mTLS 1.3 |
+| `TcpTlsTransport` | Framed TCP over `tokio-rustls` + `cyphr-tls` | Priority-scheduled multiplexed streams with PQ-hybrid mTLS 1.3 |
+| `Http2TunnelTransport` | HTTP/2 CONNECT tunnel (`http-tunnel` feature) | Proxy traversal with optional proxy auth and TLS |
+| `IpcTransport` | Unix domain socket + shared-memory ring (`ipc` feature) | Same-host peer credentials and `ShmBulkAccelerator` |
+| `AutoTransport` | Happy Eyeballs race across configured transports | Picks the first working path with fallback order |
+
+## Feature Profiles
+
+| Feature | Enables | Notes |
+| --- | --- | --- |
+| `default` | `["fleet"]` | Fleet profile with HTTP/2 tunnel support |
+| `fleet` | `["http-tunnel"]` | Excludes `nexar-cluster`, `nexar-rdma`, and `nexar-nccl` |
+| `cluster` | `["fleet", "dep:nexar-cluster"]` | Adds discovery, topologies, collectives, recovery, and elastic scaling |
+| `ipc` | `["nexar-transport/ipc"]` | Adds Unix IPC transport and shared-memory bulk ring |
+| `http-tunnel` | `["nexar-transport/http-tunnel"]` | Adds HTTP/2 tunnel transport |
+| `full` | `["fleet", "cluster", "ipc", "http-tunnel"]` | Enables every facade feature, still pure Rust |
+
+Install with:
 
 ```bash
 cargo add nexar
-cargo add tokio --features full
+cargo add nexar --features cluster
+cargo add nexar --features full
 ```
 
-Start a 4-rank local cluster and run an in-place allreduce:
+## Quick Start
+
+### Fleet: `SessionHub`, `SessionClient`, RPC, and `VerifiedStream`
 
 ```rust
-use nexar::{NexarClient, CpuAdapter, DataType, ReduceOp};
 use std::sync::Arc;
+use std::time::Duration;
 
-#[tokio::main]
-async fn main() -> nexar::Result<()> {
-    let adapter = Arc::new(CpuAdapter::new());
-    let clients = NexarClient::bootstrap_local(4, adapter).await?;
+use bytes::Bytes;
+use nexar::core::{
+    BindAddr, Capabilities, CodecFlags, CompressionFlags, DialTarget, FeatureFlags,
+    PROTOCOL_VERSION, TrafficClass, Transport, TransportKind, TransportProfile,
+};
+use nexar::rpc::{RpcCallOptions, RpcClient, RpcRouter, RpcServer, RpcServerConfig};
+use nexar::session::{
+    SessionClient, SessionClientConfig, SessionConfig, SessionHub, SessionHubConfig,
+    StaticEndpointResolver,
+};
+use nexar::transport::{QuicTransport, TlsConfig};
 
-    // Each client holds rank 0..3 with connections to all peers.
-    let client = &clients[0];
-    assert_eq!(client.rank(), 0);
-    assert_eq!(client.world_size(), 4);
+async fn run_fleet(server_tls: TlsConfig, client_tls: TlsConfig) -> nexar::core::Result<()> {
+    let caps = Capabilities {
+        protocol_min: 1,
+        protocol_max: PROTOCOL_VERSION,
+        feature_flags: FeatureFlags::DATAGRAMS | FeatureFlags::CLASS_ISOLATION,
+        max_frame_bytes: 16 * 1024 * 1024,
+        max_concurrent_streams: 256,
+        max_datagram_bytes: 1200,
+        traffic_class: TrafficClass::Data,
+        transport_mask: TransportKind::Quic.bit(),
+        codec_mask: CodecFlags::RAW_BYTES,
+        compression_mask: CompressionFlags::NONE,
+    };
 
-    // Run allreduce in-place across all ranks.
-    let mut data = vec![1.0f32; 1024];
-    unsafe {
-        client.all_reduce(
-            data.as_mut_ptr() as u64,
-            1024,
-            DataType::F32,
-            ReduceOp::Sum,
-        ).await?;
-    }
+    let server_transport = QuicTransport::new(server_tls);
+    let ep = server_transport
+        .bind(
+            BindAddr::Socket(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))),
+            TransportProfile::Datacenter,
+        )
+        .await?;
+    let addr = ep.local_addr();
 
+    let mut hub_cfg = SessionHubConfig::new(caps);
+    hub_cfg.session_config = SessionConfig::fleet();
+    let hub = SessionHub::start(ep, hub_cfg)?;
+
+    let client_transport: Arc<dyn Transport> = Arc::new(QuicTransport::new(client_tls));
+    let resolver = Arc::new(StaticEndpointResolver::from_targets(vec![
+        DialTarget::Socket {
+            addr: match addr {
+                nexar::core::PeerAddr::Socket(sock) => sock,
+                _ => return Err(nexar::core::NexarError::InvalidConfig("expected socket addr".into())),
+            },
+            server_name: "localhost".to_owned(),
+        },
+    ]));
+    let client = SessionClient::start(
+        client_transport,
+        resolver,
+        caps,
+        SessionClientConfig::default(),
+    )?;
+
+    let session = client.wait_connected().await?;
+    let mut router = RpcRouter::new();
+    router.register_unary(1, |_ctx, req| async move { Ok(req) });
+    let _server = RpcServer::new(router, RpcServerConfig::default())
+        .map_err(|e| nexar::core::NexarError::InvalidConfig(e.to_string()))?
+        .serve_session(
+            hub.peer_ids()
+                .first()
+                .and_then(|peer| hub.primary_session(peer))
+                .ok_or(nexar::core::NexarError::Closed)?,
+        );
+
+    let rpc = RpcClient::new(session);
+    let reply = rpc
+        .call_unary(1, Bytes::from_static(b"ping"), RpcCallOptions::default())
+        .await
+        .map_err(|e| nexar::core::NexarError::Transport(e.to_string()))?;
+    assert_eq!(reply, Bytes::from_static(b"ping"));
+
+    client.shutdown_wait().await;
+    hub.drain(Duration::from_secs(2)).await;
     Ok(())
 }
 ```
 
-The raw-pointer collective methods are `unsafe`. The caller must keep the buffer valid and sized for `count` elements of `dtype` until the call returns.
+For a complete runnable version including server-streaming RPC and BLAKE3 `VerifiedSender`/`VerifiedReceiver`, run `cargo run -p nexar --example fleet_rpc_and_stream`.
 
-## Multi-host deployment
+### Cluster: `Communicator` and `all_reduce_slice`
 
-`bootstrap_local` runs every rank in one process. For one process per rank, start rank 0 with `bootstrap_seed` and every other rank with `bootstrap_join`. Each host sets `advertise_addr` to its own reachable IP:
+Enable the `cluster` feature to form a peer mesh and run typed collectives without raw pointers:
 
 ```rust
-use nexar::{ClusterConfig, CpuAdapter, NexarClient};
-use std::sync::Arc;
+use nexar::cluster::{Communicator, ReduceOp};
 
-async fn join(is_seed: bool) -> nexar::Result<NexarClient> {
-    let seed_addr = "10.0.0.1:7000".parse().unwrap();
-    let cfg = ClusterConfig::new(4)
-        .with_bind_addr("0.0.0.0:7001".parse().unwrap())
-        .with_advertise_addr("10.0.0.2:7001".parse().unwrap())
-        .with_cluster_token(std::env::var("NEXAR_CLUSTER_TOKEN").unwrap());
-    let adapter = Arc::new(CpuAdapter::new());
-    if is_seed {
-        NexarClient::bootstrap_seed(seed_addr, &cfg, adapter).await
-    } else {
-        NexarClient::bootstrap_join(seed_addr, &cfg, adapter).await
-    }
+async fn sum_across_ranks(comm: &Communicator) -> nexar::core::Result<Vec<f32>> {
+    let local = vec![(comm.rank().get() + 1) as f32; 16];
+    let mut reduced = vec![0.0f32; 16];
+    comm.all_reduce_slice(&local, &mut reduced, ReduceOp::Sum).await?;
+    Ok(reduced)
 }
 ```
 
-Formation runs in four steps:
-
-1. Each worker sends `Hello` to the seed. The seed assigns ranks and answers with `Welcome`: the rank and an mTLS certificate from an ephemeral cluster CA.
-2. Each rank binds its mesh listener and reports the address with `MeshListen`.
-3. The seed broadcasts the `PeerTable` once every rank reports. Each rank dials higher ranks and accepts lower ranks.
-4. Each rank enters the seed's ready barrier. The bootstrap returns once every rank is ready.
-
-`ClusterConfig` fields:
-
-| Field            | Meaning                                                                                           |
-| ---------------- | ------------------------------------------------------------------------------------------------- |
-| `world_size`     | Number of ranks. Every process uses the same value.                                               |
-| `bind_addr`      | Local mesh listener. The port carries QUIC (UDP) and the TCP bulk sidecar.                        |
-| `advertise_addr` | Address peers dial. Default: `bind_addr`. An unspecified IP becomes the IP the seed observes.     |
-| `requested_rank` | Rank this process asks for. Default: the seed assigns ranks in arrival order.                     |
-| `cluster_token`  | Shared secret. Default: `NEXAR_CLUSTER_TOKEN`.                                                    |
-| `join_timeout`   | Limit for the whole formation. Default: 60 s.                                                     |
-| `nexar`          | `NexarConfig` of the returned client.                                                             |
-
-Set these on every host:
-
-- **Seed address:** every process uses the address the seed binds. Rank 0 binds it.
-- **Token:** the bootstrap connection does not verify the seed's certificate. The token is the only defense against a stranger who joins or poses as the seed. A bind, seed, or advertise address that is not loopback requires a token, on every `SeedNode` constructor too. Use the same secret on every process.
-- **Firewall:** open the seed port for UDP. Open each rank's mesh port for UDP (QUIC) and TCP (bulk sidecar). With `bind_addr` port 0, the ports are ephemeral. Fix the port to write a firewall rule.
-- **NAT and containers:** set `advertise_addr` to the address peers can reach. With a published container port, map the same port for UDP and TCP.
-- **Sidecar:** set the same `enable_tcp_bulk_sidecar` and `encrypt_bulk_transport` on every rank. A mismatch fails formation. Set `max_frame_bytes` (default 4 GiB) to the largest message you send; a longer frame closes the sidecar with `FrameTooLarge`.
-
-### Shutdown
-
-Call `client.shutdown().await` on every rank after its last send and recv, before the process exits. Closing a QUIC connection discards data the peer has not acknowledged, so a rank that exits right after its last collective can lose that collective's final message.
-
-`shutdown` flushes and closes the TCP sidecars, exchanges a `DONE` byte with every direct peer, and closes each connection once the peer is done too. A peer that dropped its client counts as done. After the barrier timeout, or the limit passed to `shutdown_with_timeout`, every connection closes anyway and the call returns `ShutdownIncomplete` with the peers that did not finish. A peer that answers with another byte, finishes its stream early, or resets it lands in `ShutdownIncomplete::bad_signal`.
-
-`shutdown` takes the client by value. A client shared as `Arc<NexarClient>` needs every other holder dropped first, then `Arc::into_inner`.
-
-Dropping the last client that shares a mesh closes its connections at once. Unlike `shutdown`, a drop can lose unacknowledged data.
-
-A failure on one rank aborts formation on every rank with a typed error: `RankConflict`, `ClusterTokenMismatch`, `ProtocolMismatch`, `ClusterFormationTimeout`, `JoinTimeout`, or `ConnectionFailed { rank }`.
-
-## Collectives
-
-`NexarClient` exposes 11 collectives. Each one has an `_nb` variant that returns a `CollectiveHandle`. Call `wait` on the handle to finish the operation.
-
-| Operation        | Algorithm                                                            |
-| ---------------- | -------------------------------------------------------------------- |
-| `all_reduce`     | Ring. Basic ring for small worlds, pipelined ring for large messages |
-| `broadcast`      | Flat fan-out for small worlds, tree for larger worlds                |
-| `all_gather`     | Ring                                                                 |
-| `reduce_scatter` | Ring                                                                 |
-| `reduce`         | Binomial tree                                                        |
-| `all_to_all`     | Each rank sends a distinct chunk to every other rank                 |
-| `gather`         | Root receives from all peers concurrently                            |
-| `scatter`        | Root sends one chunk to each rank                                    |
-| `scan`           | Hillis-Steele prefix, O(log N) rounds                                |
-| `exclusive_scan` | Exclusive variant of `scan`                                          |
-| `barrier`        | Two-phase below 5 ranks, dissemination at 5 or more ranks            |
-
-The client also exposes `all_reduce_host`, `all_reduce_device`, and the other `_host` and `_device` variants. The `_device` variants take memory managed by a `DeviceAdapter`.
-
-## Features
-
-- **Point-to-point:** tagged `send` and `recv` between any two ranks. A receive takes only its own tag, in send order. See [Receive semantics](#receive-semantics).
-- **Elastic membership:** `rebuild_adding` and `rebuild_excluding` change the communicator at run time. With `bootstrap_elastic`, a new process joins through `JoiningNode` at the next checkpoint.
-- **Fault recovery:** `RecoveryPolicy::Automatic`, `Manual`, or `Abort`. Healthy ranks agree on the failed set and rebuild.
-- **Sparse topologies:** `TopologyStrategy::FullMesh`, `KRegular { degree }`, and `Hypercube`. Traffic to non-neighbors relays through peers.
-- **Compressed allreduce:** `TopKCompressor` and random-K gradient compression.
-- **RPC:** `register_rpc` registers a handler by function ID. `rpc` and `rpc_with_timeout` call it on a rank. Responses match requests by request ID.
-- **Device adapters:** the `DeviceAdapter` trait stages device memory for network I/O. `CpuAdapter` ships with nexar. `CudaAdapter` ships with `nexar-rdma` behind the `gpudirect` feature.
+For a complete runnable 4-rank loopback ring example with `BoundSeedServer`, `SeedDiscovery`, `all_reduce_slice` (`Sum` and `Avg`), `split`, and coordinated `shutdown`, run `cargo run -p nexar --features cluster --example cluster_allreduce`.
 
 ## Examples
 
-Runnable examples live in [`nexar/examples/`](nexar/examples/):
+| Example | Features | Description |
+| --- | --- | --- |
+| [`fleet_rpc_and_stream`](nexar/examples/fleet_rpc_and_stream.rs) | default (`fleet`) | Loopback QUIC `SessionHub` + `SessionClient`, unary and server-streaming RPC, and BLAKE3 `VerifiedStream` |
+| [`cluster_allreduce`](nexar/examples/cluster_allreduce.rs) | `cluster` | 4-rank loopback QUIC ring with `SeedDiscovery`, `all_reduce_slice` (`Sum`/`Avg`), `split`, and `shutdown` |
 
-| Example                                        | What it shows                                         |
-| ---------------------------------------------- | ----------------------------------------------------- |
-| [`send_recv`](nexar/examples/send_recv.rs)     | Point-to-point tagged send and recv between two ranks |
-| [`allreduce`](nexar/examples/allreduce.rs)     | Ring allreduce (Sum) across 4 ranks                   |
-| [`broadcast`](nexar/examples/broadcast.rs)     | Tree broadcast from root to all ranks                 |
-| [`barrier`](nexar/examples/barrier.rs)         | Barrier synchronization with staggered arrivals       |
-| [`rpc`](nexar/examples/rpc.rs)                 | Register a remote function and call it across ranks   |
-| [`seed_worker`](nexar/examples/seed_worker.rs) | One process per rank: `seed` and `join` modes         |
+## Benchmarks
 
-Run an example from the repository root:
+Recorded loopback release-mode `--quick` measurements:
 
-```bash
-cargo run -p nexar --example send_recv
-cargo run -p nexar --example allreduce
-```
+| Benchmark | Metric | Recorded Value |
+| --- | --- | --- |
+| `transport_matrix` | QUIC 64 B RPC p50 | `50.6 µs` |
+| `transport_matrix` | IPC bulk throughput | `3.81 GiB/s` |
+| `fleet_slo` | Combined client + hub idle RSS | `59.4 KiB/session` |
+| `fleet_slo` | TCP+TLS P0-under-P4 p99 | `2.44 ms` |
+| `fleet_slo` | `VerifiedStream` (NONE) | `1.88 GiB/s` |
+| `fleet_slo` | `VerifiedStream` (LZ4) | `1.58 GiB/s` |
+| `cluster_collectives` | 4-rank QUIC ring collectives | Recorded via `--bench cluster_collectives` |
 
-## Architecture
+Numbers reflect single-host loopback release builds with `--quick` and vary by CPU, kernel, and NIC.
 
-```
-seed node (discovery only, no data routing)
-    │
-    ├── worker 0 ──── worker 1
-    │       \            /
-    │        \          /
-    │         worker 2 ── worker 3
-    │              ...
-    └── direct peer-to-peer mesh
-```
+## Commands
 
-Workers connect to the seed to get a rank, a certificate, and the peer table. They then open direct mTLS QUIC connections to their peers. The seed is not on the data path.
-
-Each peer connection runs a router. The router accepts incoming QUIC streams and sends each message to the receiver of its key:
-
-| Receive key                            | Traffic                                    | Order within the key   |
-| -------------------------------------- | ------------------------------------------ | ---------------------- |
-| `LaneKey::Data { comm_id, tag }`       | Point-to-point `send` / `recv`, `_iov`     | Send order (FIFO)      |
-| `LaneKey::Tagged { comm_id, tag }`     | `send_bytes_tagged` / `recv_bytes_tagged`  | Send order (FIFO)      |
-| `LaneKey::Raw { comm_id }`             | `send_bytes` / `recv_bytes`                | Send order (FIFO)      |
-| `ControlKey` (barrier epoch, recovery) | Barrier, recovery, elastic checkpoints     | None; epochs keep apart |
-| RPC requests, responses by request ID  | `rpc` calls and replies                    | None                   |
-
-### Receive semantics
-
-- A receive for `(src, key)` waits for a message with that key from `src`. It never takes, or fails on, a message with another key. That message stays queued for its own receiver.
-- Ordered: the messages of one byte lane from one sender, in the order their sends started on the connection. Each communicator (root, split, rebuilt) has its own tag space.
-- Not ordered: different keys, different senders, control messages within one key, and traffic that relays through other ranks in a sparse topology.
-- Each key queues `NexarConfig::recv_queue_depth` messages per peer (default 256). A message past that waits unread in its QUIC stream, and QUIC flow control slows its sender. Other keys from the same peer go on while the peer's open streams stay under the QUIC limit of 1024.
-- A send that fails or is cancelled does not stall the lane. The sender reports its sequence number in a skip notice, and later messages pass it.
-- When a peer disconnects, receivers first get the complete messages already queued, then `NexarError::PeerDisconnected`.
-- A message longer than `NexarConfig::max_frame_bytes` is refused before any allocation: the router stops its stream, logs `FrameTooLarge`, and the sender's write fails. The router of each peer reads at most `NexarConfig::recv_inflight_bytes` of payload at once (default 4 GiB). A message past that waits unread in its QUIC stream. A message longer than the budget reads alone.
-- The receiver refuses a sequence number 65536 or more past the lowest unknown one. A hostile peer cannot grow the reorder state.
-- Receives are cancel-safe: a receive dropped by a timeout consumes nothing.
-- The TCP bulk sidecar that collectives use is one ordered TCP stream per peer. A lagging tag on it delays the tags behind it.
-
-### Stream protocol
-
-Each QUIC unidirectional stream starts with a 1-byte tag:
-
-| Tag    | Stream content                                                                                                       |
-| ------ | -------------------------------------------------------------------------------------------------------------------- |
-| `0x01` | Framed message: 8-byte length, then a serialized `NexarMessage`                                                      |
-| `0x05` | Sequenced bytes: lane kind (1 byte), `comm_id` (8), tag (8), sequence number (8), length (8), then the payload       |
-| `0x06` | Skip notice: count (4 bytes), then that many 8-byte sequence numbers the sender abandoned                             |
-
-Integers are little-endian. One counter per connection numbers every sequenced message.
-
-Messages use rkyv serialization.
-
-## Crates
-
-| Crate                      | What it provides                                             | Native dependencies                  |
-| -------------------------- | ------------------------------------------------------------ | ------------------------------------ |
-| `nexar`                    | Core runtime: QUIC transport, collectives, RPC               | `ring` builds bundled C and assembly |
-| `nexar-rdma`               | RDMA transport for InfiniBand and RoCE                       | `libibverbs` (rdma-core)             |
-| `nexar-rdma` + `gpudirect` | GPU memory to RDMA NIC, `CudaAdapter`                        | `libibverbs` and CUDA runtime        |
-| `nexar-nccl`               | Hierarchical communicator: NCCL intra-node, nexar inter-node | CUDA runtime and NCCL                |
-
-Build each crate from the repository root:
+Run tests:
 
 ```bash
-cargo build -p nexar --release
-cargo build -p nexar-rdma --release
-cargo build -p nexar-rdma --release --features gpudirect
-cargo build -p nexar-nccl --release
+cargo nextest run --workspace
+cargo nextest run -p nexar --no-default-features --features fleet
+cargo nextest run -p nexar --features full
+cargo test --doc --workspace
 ```
 
-Requires Rust 1.89 or later. See [CONTRIBUTING.md](CONTRIBUTING.md) for test and lint commands.
+Run examples:
 
-## When to Use nexar
+```bash
+cargo run -p nexar --example fleet_rpc_and_stream
+cargo run -p nexar --features cluster --example cluster_allreduce
+```
 
-**Use nexar when:**
+Run benchmarks:
 
-- You need collectives such as allreduce or broadcast across machines.
-- You want async, non-blocking communication in Rust.
-- You want to avoid MPI installation, `mpirun`, and C FFI.
-- You are building distributed ML training or inference.
+```bash
+cargo bench -p nexar --bench transport_matrix -- --quick
+cargo bench -p nexar --bench fleet_slo -- --quick
+cargo bench -p nexar --features cluster --bench cluster_collectives -- --quick
+```
 
-**Use NCCL directly when:**
+Run the pure-Rust dependency gate:
 
-- All GPUs sit in one machine. NCCL uses the local interconnect without a network hop.
+```bash
+bash scripts/ci/check_purity.sh --include-facade
+```
 
-## Contributing
+## Requirements
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for conventions and checks.
-
-Questions and design discussion happen on [Discord](https://discord.gg/jBhFk9kHPg).
+- Rust `1.95` or later (edition `2024`).
+- No system C libraries are required for `nexar --features full`, `nexar-rdma`, or `nexar-nccl` default builds.
+- Optional GPU execution in `nexar-nccl` requires `--features nccl` plus CUDA and NCCL runtimes.
 
 ## License
 

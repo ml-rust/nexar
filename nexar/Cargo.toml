@@ -49,3 +49,10 @@ harness = false
 name = "cluster_collectives"
 harness = false
 required-features = ["cluster"]
+
+[[example]]
+name = "fleet_rpc_and_stream"
+
+[[example]]
+name = "cluster_allreduce"
+required-features = ["cluster"]

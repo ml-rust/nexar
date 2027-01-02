@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.4.0] - 2027-01-02
+
+Clean-slate layered architecture built on `cyphr 0.1.1` with pure-Rust post-quantum hybrid TLS 1.3 and QUIC. Zero C/C++ crypto or compression dependencies under `nexar --features full`.
+
+### Breaking
+
+- Replaced the single-crate `0.3.0` API with an 8-crate workspace (`nexar-core`, `nexar-transport`, `nexar-session`, `nexar-cluster`, `nexar-rdma`, `nexar-nccl`, `nexar`, `nexar-sim`).
+- Default feature profile on `nexar` is now `fleet` (excludes `nexar-cluster`, `nexar-rdma`, and `nexar-nccl`). Enable `cluster` or `full` for distributed collectives.
+- Replaced `ring`/`aws-lc-rs`-backed TLS with `cyphr 0.1.1` post-quantum hybrid mTLS 1.3 (`cyphr-tls`, `cyphr-quic`, `cyphr-pki`, `cyphr-identity`).
+- Raised edition to `2024` and MSRV to `1.95`.
+- Replaced `NexarClient` with `Session`/`SessionHub`/`SessionClient` for fleet workloads and `Communicator` (in `nexar-cluster`) for cluster collectives.
+- Removed C/C++ `libibverbs` and `bindgen` build dependencies from `nexar-rdma` and made NCCL optional behind the `nccl` feature in `nexar-nccl`.
+
+### Added
+
+- **Pure-Rust transport layer (`nexar-transport`):** `QuicTransport`, `TcpTlsTransport`, `Http2TunnelTransport` (`http-tunnel`), `IpcTransport` with `ShmBulkAccelerator` (`ipc`), and `AutoTransport` Happy Eyeballs dialing.
+- **Session layer (`nexar-session`):** authenticated `Session`, storm-protected `SessionHub` with live `RevocationHub` eviction and graceful drain, and persistent `SessionClient` with jittered backoff, failover, and liveness probing.
+- **Four-mode async RPC (`nexar-session::rpc`):** unary, server-streaming, client-streaming, and bidirectional streaming with `RawBytesCodec`, `JsonCodec`, `PostcardCodec`, and `RkyvCodec`.
+- **Verified streaming (`nexar-session::stream`):** BLAKE3 Merkle-authenticated `VerifiedSender`/`VerifiedReceiver` with chunk bitmaps, resume requests, pacing, and pure-Rust LZ4/Zstd compression.
+- **Relay and caching (`nexar-session::relay`):** signed/E2EE `RelayRouter`, topic subscriptions, upstream failover, and `ArtifactCache`.
+- **Cluster collectives (`nexar-cluster`):** `BoundSeedServer`/`SeedDiscovery` with bootstrap authentication, `StaticDiscovery`, `FullMesh`/`Ring`/`Hypercube`/`KRegular` topologies, 11 collectives (including safe slice APIs), SIMD reductions, `TopK`/`RandomK` gradient compression, automatic fault recovery, and elastic join/leave.
+- **Pure-Rust accelerator boundaries:** `nexar-rdma` Linux `uverbs` discovery with `RdmaBulkAccelerator` and `establish_rdma_mesh`; `nexar-nccl` `HierarchicalComm` with `GpuCollectiveBackend`, `MockGpuBackend`, and optional `nccl` feature.
+- **Verification suites:** deterministic `nexar-sim` network, chaos/fuzz/soak tests, loopback release benchmarks (`transport_matrix`, `fleet_slo`, `cluster_collectives`), and `scripts/ci/check_purity.sh`.
+- **Examples:** `fleet_rpc_and_stream` (default `fleet`) and `cluster_allreduce` (`cluster`).
+
+### Changed
+
+- Repository URLs and release workflows now target `https://github.com/mata-my/nexar`.
+- Publish workflow deploys workspace crates in dependency order (`nexar-core`, `nexar-transport`, `nexar-session`, `nexar-cluster`, then `nexar`, `nexar-rdma`, and `nexar-nccl`).
+
 ## [0.3.0] - 2026-12-27
 
 ### Breaking

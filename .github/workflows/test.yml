@@ -1,4 +1,4 @@
-# Reusable test workflow: lint, format, docs, cross-platform tests.
+# Reusable test workflow: lint, format, purity, docs, and cross-platform tests.
 #
 # Called by:
 #   - ci.yml              (PR checks and manual dispatch)
@@ -19,7 +19,7 @@ env:
 
 jobs:
   lint:
-    name: Lint, Format & Docs
+    name: Lint, Format, Purity & Docs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,8 +29,10 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libibverbs-dev
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -39,28 +41,37 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-      - name: Run clippy (nexar)
-        run: cargo clippy -p nexar --all-targets -- -D warnings
+      - name: Run clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run clippy (nexar-rdma)
-        run: cargo clippy -p nexar-rdma --all-targets -- -D warnings
+      - name: Run clippy (nexar fleet)
+        run: cargo clippy -p nexar --no-default-features --features fleet --all-targets -- -D warnings
 
-      # nexar-nccl uses cudarc with dynamic-loading; check (not clippy) to avoid
-      # build-script failures on runners without CUDA headers.
-      - name: Check nexar-nccl
-        run: cargo check -p nexar-nccl
+      - name: Run clippy (nexar full)
+        run: cargo clippy -p nexar --features full --all-targets -- -D warnings
 
-      - name: Build docs (nexar)
-        run: cargo doc -p nexar --no-deps
+      - name: Build docs (workspace)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
 
-      - name: Build docs (nexar-rdma)
-        run: cargo doc -p nexar-rdma --no-deps
+      - name: Check pure-Rust dependency purity
+        run: bash scripts/ci/check_purity.sh --include-facade
 
-      - name: Build docs (nexar-nccl)
-        run: cargo doc -p nexar-nccl --no-deps
+      - name: Check examples and benches (nexar full)
+        run: cargo check -p nexar --features full --examples --benches
 
-      - name: Run doctests
-        run: cargo test -p nexar --doc
+      - name: Run tests (workspace)
+        run: cargo nextest run --workspace
+
+      - name: Run tests (nexar fleet)
+        run: cargo nextest run -p nexar --no-default-features --features fleet
+
+      - name: Run tests (nexar full)
+        run: cargo nextest run -p nexar --features full
+
+      - name: Run doctests (workspace)
+        run: cargo test --doc --workspace
 
       - name: Shellcheck release scripts
         run: shellcheck scripts/ci/*.sh
@@ -71,9 +82,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Cross-platform tests for nexar core only.
-        # nexar-rdma requires InfiniBand hardware (libibverbs).
-        # nexar-nccl requires NVIDIA GPU + NCCL runtime.
         os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
@@ -82,9 +90,14 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: test
 
       - name: Run tests (nexar)
-        run: cargo test -p nexar
+        run: cargo nextest run -p nexar

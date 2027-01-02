@@ -16,9 +16,14 @@ use nexar_core::{
     PROTOCOL_VERSION, SessionId, TrafficClass, Transport, TransportKind, TransportProfile,
 };
 use nexar_session::rpc::{
-    RawBytesCodec, RpcCallOptions, RpcClient, RpcCodec, RpcError, RpcRouter, RpcServer,
-    RpcServerConfig,
+    RawBytesCodec, RpcCallOptions, RpcClient, RpcRouter, RpcServer, RpcServerConfig,
 };
+#[cfg(any(
+    feature = "codec-rkyv",
+    feature = "codec-postcard",
+    feature = "codec-json"
+))]
+use nexar_session::rpc::{RpcCodec, RpcError};
 use nexar_session::{Session, SessionConfig, SessionMode};
 use nexar_sim::SimNetwork;
 

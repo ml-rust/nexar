@@ -1,64 +1,43 @@
 # nexar-rdma
 
-RDMA and GPUDirect transport extensions for [nexar](https://crates.io/crates/nexar).
+Pure-Rust Linux `uverbs` discovery boundary and typed `BulkAccelerator` adapter for [nexar](https://crates.io/crates/nexar).
 
-Provides InfiniBand/RoCE kernel-bypass transport as a drop-in extension to nexar's QUIC-based communication. After bootstrapping a nexar cluster, establish an RDMA mesh over the existing connections for zero-copy, OS-bypass data transfers.
+Version `0.4.0` removes all C, `libibverbs`, `libclang`, and `bindgen` build dependencies. The crate compiles in pure Rust with `#![forbid(unsafe_code)]`.
 
-## Features
+## Capabilities
 
-| Feature      | What it enables                                   | Extra dependencies          |
-| ------------ | ------------------------------------------------- | --------------------------- |
-| *(default)*  | RDMA transport via ibverbs (InfiniBand/RoCE)      | `libibverbs` (rdma-core)    |
-| `gpudirect`  | GPU memory ↔ NIC directly, `CudaAdapter`          | `libibverbs` + CUDA runtime |
+- **Device discovery:** `discover_devices` scans Linux `/sys/class/infiniband` and returns typed `UverbsDeviceInfo` records.
+- **Transport boundary:** `RdmaDevice` defines the queue-pair, memory-region, and completion-queue trait implemented by `LoopbackRdmaDevice` for tests and future kernel-bypass backends.
+- **Bulk adapter:** `RdmaBulkAccelerator` implements `nexar_core::BulkAccelerator` over `RdmaDevice`.
+- **Cluster bootstrap:** `establish_rdma_mesh` exchanges `RdmaEndpointInfo` frames over a `nexar-cluster::Communicator` and registers the resulting accelerators.
 
 ## Usage
 
 ```toml
 [dependencies]
-nexar-rdma = "<use-latest-version>"
-
-# For GPUDirect:
-# nexar-rdma = { version = "<use-latest-version>", features = ["gpudirect"] }
+nexar-rdma = "0.4"
 ```
 
 ```rust
-use nexar_rdma::{bootstrap::establish_rdma_mesh, PeerConnectionRdmaExt};
+use std::sync::Arc;
+use nexar_cluster::Communicator;
+use nexar_rdma::{RdmaDevice, RdmaMeshConfig, establish_rdma_mesh};
 
-// After nexar bootstrap, each rank layers RDMA on top:
-establish_rdma_mesh(&client).await?;
-```
-
-With the `gpudirect` feature, `CudaAdapter` implements nexar's `DeviceAdapter` trait for GPU memory, and `NexarClientRdmaExt` adds RDMA-accelerated collective operations.
-
-## Shutdown
-
-Every rank calls `NexarClient::shutdown` before exit, after its last RDMA and QUIC transfer. Shutdown drains QUIC streams and TCP sidecars only, so await every RDMA send and receive first. The RDMA state lives in the client's peer connections and drops with them.
-
-`shutdown` takes the client by value, so it needs sole ownership. A client shared as `Arc<NexarClient>` (for example by a `nexar-nccl` `HierarchicalComm`) needs every other holder dropped first:
-
-```rust
-drop(comm); // every holder of an Arc clone
-let client = std::sync::Arc::into_inner(client)
-    .expect("another Arc<NexarClient> clone is still alive");
-client.shutdown().await?;
+async fn setup_rdma(
+    comm: &Communicator,
+    device: Arc<dyn RdmaDevice>,
+) -> nexar_core::Result<()> {
+    let _accels = establish_rdma_mesh(comm, device, RdmaMeshConfig::default()).await?;
+    Ok(())
+}
 ```
 
 ## Building
 
-The build generates the libibverbs bindings from the system headers. It needs:
-
-- libibverbs headers: `libibverbs-dev` (Debian, Ubuntu) or `rdma-core` (Arch, Fedora).
-- libclang, for bindgen.
-- pkg-config, optional. Without it the build links `-libverbs` from the default search path.
-
-Set `NEXAR_RDMA_INCLUDE_DIR` when `infiniband/verbs.h` is outside the default include path.
+No system headers or native libraries are required:
 
 ```bash
-# RDMA (requires libibverbs / rdma-core)
 cargo build -p nexar-rdma --release
-
-# GPUDirect RDMA (requires libibverbs + CUDA)
-cargo build -p nexar-rdma --release --features gpudirect
 ```
 
 ## License

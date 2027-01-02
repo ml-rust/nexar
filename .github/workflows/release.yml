@@ -2,7 +2,7 @@
 # tag and runs the full suite. Then run this workflow with that tag.
 #
 # Stages:
-#   publish_crate   -> crates.io: nexar, then nexar-rdma and nexar-nccl
+#   publish_crate   -> crates.io in dependency order (skipping nexar-sim)
 #   github_release  -> GitHub Release, with the changelog section as the body
 #
 # Each stage is idempotent and selectable alone. The publish stage skips a version
@@ -18,11 +18,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish, e.g. v0.2.1"
+        description: "Release tag to publish, e.g. v0.4.0"
         required: true
         type: string
       publish_crate:
-        description: "Publish nexar, nexar-rdma and nexar-nccl to crates.io"
+        description: "Publish workspace crates (excluding nexar-sim) to crates.io"
         type: boolean
         default: true
       github_release:
@@ -62,9 +62,6 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
 
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libibverbs-dev
-
       - name: Set version from tag
         run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}"
 
@@ -80,7 +77,7 @@ jobs:
 
           is_published() {
             curl -sf \
-              -H "User-Agent: nexar-ci (github.com/ml-rust/nexar)" \
+              -H "User-Agent: nexar-ci (github.com/mata-my/nexar)" \
               "https://crates.io/api/v1/crates/$1/$2" > /dev/null 2>&1
           }
 
@@ -129,8 +126,11 @@ jobs:
             echo "::endgroup::"
           }
 
-          publish_tier "1 (core)" nexar
-          publish_tier "2 (extensions)" nexar-rdma nexar-nccl
+          publish_tier "1 (core)" nexar-core
+          publish_tier "2 (transport)" nexar-transport
+          publish_tier "3 (session)" nexar-session
+          publish_tier "4 (cluster)" nexar-cluster
+          publish_tier "5 (facade and extensions)" nexar nexar-rdma nexar-nccl
 
   # ── GitHub Release ──────────────────────────────────────────────────────────
   # Independent of publish-crate: a crates.io outage does not block the release.
@@ -165,9 +165,9 @@ jobs:
             cat /tmp/changelog-section.md
             echo
             if [[ -n "$PREVIOUS_TAG" ]]; then
-              echo "**Full diff:** https://github.com/ml-rust/nexar/compare/${PREVIOUS_TAG}...${TAG}"
+              echo "**Full diff:** https://github.com/mata-my/nexar/compare/${PREVIOUS_TAG}...${TAG}"
             else
-              echo "**Tree:** https://github.com/ml-rust/nexar/tree/${TAG}"
+              echo "**Tree:** https://github.com/mata-my/nexar/tree/${TAG}"
             fi
           } > /tmp/release-notes.md
 
