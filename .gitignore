@@ -96,3 +96,7 @@ dmypy.json
 .gradle/
 
 .cargo/
+
+# Local agent, planning, and session scratch (never committed to public history)
+/.agents/
+/.claude/
