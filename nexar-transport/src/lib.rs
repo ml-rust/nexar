@@ -2,8 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod memory;
 pub mod tls;
 
+pub use memory::{
+    BudgetGuard, BufferPool, ByteBudget, PoolBuilder, PoolProfile, PooledBuf, PooledStats,
+    ScopedBudget, ScopedBudgetGuard, TierConfig,
+};
 pub use tls::{
     ALPN_NEXAR_H2, ALPN_NEXAR_QUIC, ALPN_NEXAR_TCP, PolicyBoundResolver, RevocationHub,
     RevocationNotice, RevokingClientCertVerifier, RevokingServerCertVerifier, TlsConfig,

@@ -1283,6 +1283,8 @@ name = "nexar-transport"
 version = "0.4.0"
 dependencies = [
  "arc-swap",
+ "bytes",
+ "crossbeam-queue",
  "cyphr-core",
  "cyphr-identity",
  "cyphr-keys",
