@@ -7,5 +7,22 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+arc-swap.workspace = true
+cyphr-core = { workspace = true, features = ["std"] }
+cyphr-identity = { workspace = true, features = ["std"] }
+cyphr-keys = { workspace = true, features = ["std"] }
+cyphr-pki = { workspace = true, features = ["std"] }
+cyphr-quic = { workspace = true, features = ["runtime-tokio"] }
+cyphr-tls = { workspace = true, features = ["std"] }
+nexar-core.workspace = true
+quinn.workspace = true
+quinn-proto.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+
 [lints]
 workspace = true
