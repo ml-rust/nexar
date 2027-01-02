@@ -7,11 +7,21 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["codec-json", "codec-postcard", "codec-rkyv"]
+codec-json = ["dep:serde", "dep:serde_json"]
+codec-postcard = ["dep:serde", "dep:postcard"]
+codec-rkyv = ["dep:rkyv"]
+
 [dependencies]
 bytes.workspace = true
 cyphr-core = { workspace = true, features = ["std"] }
 nexar-core.workspace = true
 nexar-transport.workspace = true
+postcard = { workspace = true, optional = true }
+rkyv = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 tokio.workspace = true
 tracing.workspace = true
 
@@ -21,6 +31,7 @@ cyphr-keys = { workspace = true, features = ["std"] }
 cyphr-pki = { workspace = true, features = ["std"] }
 cyphr-tls = { workspace = true, features = ["std"] }
 nexar-sim.workspace = true
+nexar-transport = { workspace = true, features = ["http-tunnel", "ipc"] }
 
 [lints]
 workspace = true

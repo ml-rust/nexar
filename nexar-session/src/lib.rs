@@ -13,6 +13,7 @@ pub mod hub_registry;
 pub mod hub_types;
 pub mod lane;
 pub mod resolver;
+pub mod rpc;
 pub mod scheduler;
 pub mod session;
 mod session_forward;
@@ -49,6 +50,11 @@ pub use lane::{
 };
 pub use resolver::{
     EndpointResolver, ResolvedEndpoint, SrvRecord, StaticEndpointResolver, order_srv_records,
+};
+pub use rpc::{
+    CancelToken, CodecInfo, RawBytesCodec, RpcCallOptions, RpcClient, RpcCodec, RpcContext,
+    RpcError, RpcFrame, RpcMode, RpcRecvStream, RpcRouter, RpcSendStream, RpcServer,
+    RpcServerConfig, RpcServerWriter, RpcSessionHandle, RpcStatus, RpcStatusError, RpcUnaryReply,
 };
 pub use scheduler::{
     DEFAULT_MAX_INFLIGHT_BYTES, OutboundPermit, OutboundScheduler, SchedulerConfig,
