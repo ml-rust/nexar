@@ -30,7 +30,9 @@ cyphr-core = { workspace = true, features = ["std"] }
 cyphr-identity = { workspace = true, features = ["std", "pki"] }
 cyphr-keys = { workspace = true, features = ["std"] }
 cyphr-pki = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+cyphr-primitives = { workspace = true, features = ["std", "blake3"] }
+nexar-sim.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "sync"] }
 
 [lints]
 workspace = true

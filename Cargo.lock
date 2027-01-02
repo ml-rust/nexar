@@ -1009,9 +1009,11 @@ dependencies = [
  "cyphr-identity",
  "cyphr-keys",
  "cyphr-pki",
+ "cyphr-primitives",
  "nexar-cluster",
  "nexar-core",
  "nexar-session",
+ "nexar-sim",
  "nexar-transport",
  "tokio",
 ]
