@@ -193,7 +193,9 @@ async fn dial_all_neighbors(
                 })?;
                 let conn = match conn {
                     Ok(conn) => conn,
-                    Err(err) if err.is_retryable() || err.is_peer_closed() => {
+                    Err(err)
+                        if (err.is_retryable() || err.is_peer_closed()) && !err.is_revoked() =>
+                    {
                         let retry_at = Instant::now().checked_add(DIAL_RETRY_DELAY);
                         if retry_at.is_some_and(|at| at < deadline) {
                             tokio::time::sleep(DIAL_RETRY_DELAY).await;
@@ -222,7 +224,9 @@ async fn dial_all_neighbors(
                 })?;
                 match sess_res {
                     Ok(session) => break session,
-                    Err(err) if err.is_retryable() || err.is_peer_closed() => {
+                    Err(err)
+                        if (err.is_retryable() || err.is_peer_closed()) && !err.is_revoked() =>
+                    {
                         conn.close(1, "retrying cluster session dial");
                         let retry_at = Instant::now().checked_add(DIAL_RETRY_DELAY);
                         if retry_at.is_some_and(|at| at < deadline) {

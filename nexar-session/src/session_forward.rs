@@ -262,6 +262,45 @@ fn spawn_close_watcher(
     })
 }
 
+pub(crate) async fn recv_fair<T>(
+    rxs: &mut [mpsc::Receiver<T>; TrafficClass::COUNT],
+    cursor: &mut usize,
+) -> Option<T> {
+    for offset in 0..TrafficClass::COUNT {
+        let idx = (*cursor + offset) % TrafficClass::COUNT;
+        if let Some(rx) = rxs.get_mut(idx)
+            && let Ok(item) = rx.try_recv()
+        {
+            *cursor = (idx + 1) % TrafficClass::COUNT;
+            return Some(item);
+        }
+    }
+    loop {
+        if rxs.iter().all(|rx| rx.is_closed() && rx.is_empty()) {
+            return None;
+        }
+        let [ctrl, data, bulk, telem] = rxs;
+        let (winner, maybe_item) = tokio::select! {
+            item = recv_if_open(ctrl) => (0, item),
+            item = recv_if_open(data) => (1, item),
+            item = recv_if_open(bulk) => (2, item),
+            item = recv_if_open(telem) => (3, item),
+        };
+        if let Some(item) = maybe_item {
+            *cursor = (winner + 1) % TrafficClass::COUNT;
+            return Some(item);
+        }
+    }
+}
+
+async fn recv_if_open<T>(rx: &mut mpsc::Receiver<T>) -> Option<T> {
+    if rx.is_closed() && rx.is_empty() {
+        std::future::pending().await
+    } else {
+        rx.recv().await
+    }
+}
+
 pub(crate) fn clone_terminal_error(err: &NexarError) -> NexarError {
     match err {
         NexarError::Closed => NexarError::Closed,
@@ -280,6 +319,170 @@ pub(crate) fn clone_terminal_error(err: &NexarError) -> NexarError {
         },
         NexarError::PolicyViolation(msg) => NexarError::PolicyViolation(msg.clone()),
         NexarError::InvalidCapabilities(msg) => NexarError::InvalidCapabilities(msg.clone()),
+        NexarError::Tls(msg) => NexarError::Tls(msg.clone()),
+        NexarError::Io(io_err) => {
+            NexarError::Io(std::io::Error::new(io_err.kind(), io_err.to_string()))
+        }
+        NexarError::ProtocolMismatch {
+            local_min,
+            local_max,
+            peer_min,
+            peer_max,
+        } => NexarError::ProtocolMismatch {
+            local_min: *local_min,
+            local_max: *local_max,
+            peer_min: *peer_min,
+            peer_max: *peer_max,
+        },
+        NexarError::FrameTooLarge { len, max } => NexarError::FrameTooLarge {
+            len: *len,
+            max: *max,
+        },
+        NexarError::DecodeFailed(msg) => NexarError::DecodeFailed(msg.clone()),
+        NexarError::EncodeFailed(msg) => NexarError::EncodeFailed(msg.clone()),
+        NexarError::Backpressure { limit } => NexarError::Backpressure { limit },
+        NexarError::ResourceLimitExceeded { limit, max, actual } => {
+            NexarError::ResourceLimitExceeded {
+                limit,
+                max: *max,
+                actual: *actual,
+            }
+        }
+        NexarError::ConnectionFailed { target, message } => NexarError::ConnectionFailed {
+            target: target.clone(),
+            message: message.clone(),
+        },
+        NexarError::Unsupported { feature } => NexarError::Unsupported { feature },
+        NexarError::InvalidConfig(msg) => NexarError::InvalidConfig(msg.clone()),
+        NexarError::Rpc { code, message } => NexarError::Rpc {
+            code: *code,
+            message: message.clone(),
+        },
+        NexarError::IntegrityMismatch { chunk_index } => NexarError::IntegrityMismatch {
+            chunk_index: *chunk_index,
+        },
+        NexarError::Transport { message, .. } => NexarError::transport(message.clone()),
+        NexarError::Crypto(cyphr_err) => {
+            if err.is_revoked() {
+                NexarError::PeerRevoked {
+                    peer_id: cyphr_err.to_string(),
+                }
+            } else if err.is_auth_error() {
+                NexarError::AuthFailed(cyphr_err.to_string())
+            } else {
+                NexarError::Tls(cyphr_err.to_string())
+            }
+        }
         other => NexarError::transport(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn clone_terminal_error_preserves_cloneable_variants() {
+        assert!(matches!(
+            clone_terminal_error(&NexarError::Tls("bad cert".into())),
+            NexarError::Tls(msg) if msg == "bad cert"
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::Io(std::io::Error::new(
+                ErrorKind::ConnectionReset,
+                "reset",
+            ))),
+            NexarError::Io(err) if err.kind() == ErrorKind::ConnectionReset
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::Backpressure { limit: "window" }),
+            NexarError::Backpressure { limit: "window" }
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::ProtocolMismatch {
+                local_min: 1,
+                local_max: 2,
+                peer_min: 3,
+                peer_max: 4,
+            }),
+            NexarError::ProtocolMismatch {
+                local_min: 1,
+                local_max: 2,
+                peer_min: 3,
+                peer_max: 4,
+            }
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::PeerRevoked {
+                peer_id: "peer-9".into(),
+            }),
+            NexarError::PeerRevoked { peer_id } if peer_id == "peer-9"
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::FrameTooLarge { len: 10, max: 5 }),
+            NexarError::FrameTooLarge { len: 10, max: 5 }
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::DecodeFailed("bad".into())),
+            NexarError::DecodeFailed(msg) if msg == "bad"
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::EncodeFailed("bad".into())),
+            NexarError::EncodeFailed(msg) if msg == "bad"
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::ResourceLimitExceeded {
+                limit: "streams",
+                max: 4,
+                actual: 5,
+            }),
+            NexarError::ResourceLimitExceeded {
+                limit: "streams",
+                max: 4,
+                actual: 5,
+            }
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::ConnectionFailed {
+                target: "127.0.0.1:1".into(),
+                message: "refused".into(),
+            }),
+            NexarError::ConnectionFailed { target, message }
+                if target == "127.0.0.1:1" && message == "refused"
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::Unsupported { feature: "dgram" }),
+            NexarError::Unsupported { feature: "dgram" }
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::InvalidConfig("bad".into())),
+            NexarError::InvalidConfig(msg) if msg == "bad"
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::Rpc {
+                code: 7,
+                message: "nope".into(),
+            }),
+            NexarError::Rpc { code: 7, message } if message == "nope"
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::IntegrityMismatch { chunk_index: 3 }),
+            NexarError::IntegrityMismatch { chunk_index: 3 }
+        ));
+        assert!(matches!(
+            clone_terminal_error(&NexarError::transport("link lost")),
+            NexarError::Transport { message, source: None } if message == "link lost"
+        ));
+        let cloned_revoked =
+            clone_terminal_error(&NexarError::Crypto(cyphr_core::CyphrError::Revoked {
+                context: "cert",
+            }));
+        assert!(
+            cloned_revoked.is_revoked()
+                && cloned_revoked.is_auth_error()
+                && !cloned_revoked.is_retryable()
+        );
     }
 }

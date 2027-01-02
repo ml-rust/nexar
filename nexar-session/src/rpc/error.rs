@@ -203,16 +203,12 @@ pub enum RpcError {
 }
 
 impl RpcError {
-    /// Maps a wire [`RpcStatusError`] into [`RpcError`].
+    /// Maps a wire [`RpcStatusError`] into [`RpcError`], preserving its server message.
     #[must_use]
     pub fn from_status_error(err: RpcStatusError) -> Self {
-        match err.code {
-            RpcStatus::DeadlineExceeded => Self::DeadlineExceeded,
-            RpcStatus::Cancelled => Self::Cancelled,
-            code => Self::Status {
-                code,
-                message: err.message,
-            },
+        Self::Status {
+            code: err.code,
+            message: err.message,
         }
     }
 
@@ -227,16 +223,30 @@ impl RpcError {
         }
     }
 
-    /// Returns `true` when this error is [`RpcError::DeadlineExceeded`].
+    /// Returns `true` when this error is a local or remote deadline-exceeded error.
     #[must_use]
     pub const fn is_deadline_exceeded(&self) -> bool {
-        matches!(self, Self::DeadlineExceeded)
+        matches!(
+            self,
+            Self::DeadlineExceeded
+                | Self::Status {
+                    code: RpcStatus::DeadlineExceeded,
+                    ..
+                }
+        )
     }
 
-    /// Returns `true` when this error is [`RpcError::Cancelled`].
+    /// Returns `true` when this error is a local or remote cancellation error.
     #[must_use]
     pub const fn is_cancelled(&self) -> bool {
-        matches!(self, Self::Cancelled)
+        matches!(
+            self,
+            Self::Cancelled
+                | Self::Status {
+                    code: RpcStatus::Cancelled,
+                    ..
+                }
+        )
     }
 }
 
@@ -318,10 +328,14 @@ mod tests {
         let dl = RpcError::from_status_error(RpcStatusError::deadline_exceeded("too slow"));
         assert!(dl.is_deadline_exceeded());
         assert_eq!(dl.status_code(), Some(RpcStatus::DeadlineExceeded));
+        assert!(dl.to_string().contains("too slow"));
+        assert!(RpcError::DeadlineExceeded.is_deadline_exceeded());
 
         let cx = RpcError::from_status_error(RpcStatusError::cancelled("gone"));
         assert!(cx.is_cancelled());
         assert_eq!(cx.status_code(), Some(RpcStatus::Cancelled));
+        assert!(cx.to_string().contains("gone"));
+        assert!(RpcError::Cancelled.is_cancelled());
 
         let inv = RpcError::from(RpcStatusError::invalid_argument("bad id"));
         assert_eq!(inv.status_code(), Some(RpcStatus::InvalidArgument));

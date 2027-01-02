@@ -18,8 +18,7 @@ use nexar_core::{
     TransportProfile,
 };
 use nexar_session::rpc::{
-    RpcCallOptions, RpcClient, RpcError, RpcRouter, RpcServer, RpcServerConfig, RpcStatus,
-    RpcStatusError,
+    RpcCallOptions, RpcClient, RpcRouter, RpcServer, RpcServerConfig, RpcStatus, RpcStatusError,
 };
 use nexar_session::{Session, SessionConfig, SessionMode};
 use nexar_sim::SimNetwork;
@@ -244,7 +243,7 @@ async fn wire_deadline_cancels_slow_handler_and_preserves_session() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, RpcError::DeadlineExceeded), "got {err:?}");
+    assert!(err.is_deadline_exceeded(), "got {err:?}");
 
     let start = Instant::now();
     while !cancelled.load(Ordering::SeqCst) && start.elapsed() < CANCEL_SLA {

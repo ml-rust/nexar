@@ -204,6 +204,12 @@ impl SessionHub {
         self.shared.is_draining()
     }
 
+    /// Returns the configured [`RevocationHub`], if revocation checks are enabled.
+    #[must_use]
+    pub fn revocation(&self) -> Option<Arc<RevocationHub>> {
+        self.shared.config.revocation.as_ref().map(Arc::clone)
+    }
+
     /// Subscribes to [`HubEvent`] notifications.
     #[must_use]
     pub fn subscribe_events(&self) -> broadcast::Receiver<HubEvent> {

@@ -13,8 +13,8 @@ use crate::rpc::codec::{CodecInfo, RawBytesCodec, RpcCodec, codec_flag_for_id};
 use crate::rpc::error::RpcError;
 use crate::rpc::stream::{RpcRecvStream, RpcSendStream, RpcUnaryReply};
 use crate::rpc::wire::{
-    CallHeader, DEFAULT_MAX_MESSAGE_BYTES, RPC_CANCEL_CODE, RpcFrame, RpcMode, write_call_header,
-    write_frame,
+    CallHeader, DEFAULT_MAX_MESSAGE_BYTES, MAX_META_BYTES, RPC_CANCEL_CODE, RpcFrame, RpcMode,
+    write_call_header, write_frame,
 };
 use crate::session::Session;
 
@@ -308,6 +308,12 @@ impl RpcClient {
             return Err(RpcError::Codec(format!(
                 "rpc codec_id {} (flag {codec_flag:#x}) was not negotiated for this session",
                 opts.codec_id
+            )));
+        }
+        if opts.metadata.len() > MAX_META_BYTES {
+            return Err(RpcError::Codec(format!(
+                "call metadata length {} exceeds max {MAX_META_BYTES}",
+                opts.metadata.len()
             )));
         }
         let deadline = compute_deadline(opts.deadline)?;

@@ -357,7 +357,7 @@ impl NexarError {
     #[must_use]
     pub fn is_peer_closed(&self) -> bool {
         match self {
-            Self::PeerDisconnected { .. } | Self::Closed => true,
+            Self::PeerDisconnected { .. } | Self::Closed | Self::PeerRevoked { .. } => true,
             Self::Io(err) => matches!(
                 err.kind(),
                 ErrorKind::ConnectionReset
@@ -369,7 +369,6 @@ impl NexarError {
             | Self::Tls(_)
             | Self::Crypto(_)
             | Self::AuthFailed(_)
-            | Self::PeerRevoked { .. }
             | Self::IdentityMismatch(_)
             | Self::PolicyViolation(_)
             | Self::ProtocolMismatch { .. }
@@ -438,6 +437,7 @@ mod tests {
         };
         assert!(revoked.is_auth_error());
         assert!(revoked.is_revoked());
+        assert!(revoked.is_peer_closed());
         assert!(!revoked.is_retryable());
 
         let cyphr_revoked = NexarError::from(cyphr_core::CyphrError::Revoked { context: "cert" });

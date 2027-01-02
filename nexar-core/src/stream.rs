@@ -11,7 +11,7 @@ use crate::{NexarError, Priority, Result};
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Unidirectional or half of a bidirectional outbound stream.
-pub trait SendStream: Send {
+pub trait SendStream: Send + Sync {
     /// Writes a single chunk to the stream.
     fn write_chunk<'a>(&'a mut self, chunk: Bytes) -> BoxFuture<'a, Result<()>>;
 
@@ -44,7 +44,7 @@ pub trait SendStream: Send {
 }
 
 /// Unidirectional or half of a bidirectional inbound stream.
-pub trait RecvStream: Send {
+pub trait RecvStream: Send + Sync {
     /// Reads up to `max_len` bytes from the stream.
     ///
     /// Returns `Ok(None)` on clean EOF. When `max_len == 0`, returns

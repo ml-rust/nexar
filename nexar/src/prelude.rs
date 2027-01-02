@@ -1,8 +1,8 @@
 //! Convenience re-exports for common Nexar types across enabled features.
 
 pub use nexar_core::{
-    AtomicMetrics, BindAddr, Capabilities, CertifiedIdentity, DialTarget, MetricsSink,
-    MetricsSnapshot, NegotiatedCapabilities, NexarError, NodeId, PeerClaims, PeerId,
+    AtomicMetrics, BindAddr, Capabilities, CertifiedIdentity, CodecFlags, DialTarget, FeatureFlags,
+    MetricsSink, MetricsSnapshot, NegotiatedCapabilities, NexarError, NodeId, PeerClaims, PeerId,
     PeerIdentityVerifier, Priority, Result, SessionId, SpkiPin, TrafficClass, TransportKind,
     TransportProfile, TrustPolicy, WorkloadId,
 };
@@ -19,12 +19,13 @@ pub use nexar_transport::Http2TunnelTransport;
 pub use nexar_transport::IpcTransport;
 
 pub use nexar_session::{
-    ActiveLivenessProbe, ArtifactCache, BackoffPolicy, ChunkBitmap, ContentRoot, DispatcherConfig,
-    DispatcherStats, GatewayBridge, MemoryArtifactCache, PING_FRAME_LEN, PING_MAGIC,
-    PING_WIRE_VERSION, PrefixedBiStream, PrefixedRecvStream, ProtocolId, RelayConfig,
-    RelayEnvelope, RelayRouter, RpcCallOptions, RpcClient, RpcRouter, RpcServer, Session,
-    SessionClient, SessionClientConfig, SessionConfig, SessionDispatcher, SessionHub,
-    SessionHubConfig, StreamConfig, Topic, TopicFilter, UpstreamFailover, VerifiedReceiver,
+    ActiveLivenessProbe, ArtifactCache, BackoffPolicy, CancelToken, ChunkBitmap, ContentRoot,
+    DispatcherConfig, DispatcherStats, GatewayBridge, HubEvent, MemoryArtifactCache,
+    PING_FRAME_LEN, PING_MAGIC, PING_WIRE_VERSION, PrefixedBiStream, PrefixedRecvStream,
+    ProtocolId, RelayConfig, RelayEnvelope, RelayRouter, RpcCallOptions, RpcClient, RpcContext,
+    RpcError, RpcRouter, RpcServer, RpcStatus, Session, SessionClient, SessionClientConfig,
+    SessionConfig, SessionDispatcher, SessionEvent, SessionHub, SessionHubConfig,
+    StaticEndpointResolver, StreamConfig, Topic, TopicFilter, UpstreamFailover, VerifiedReceiver,
     VerifiedSender,
 };
 

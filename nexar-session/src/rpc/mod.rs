@@ -1,6 +1,7 @@
 //! Four-mode async RPC over `Session` bidirectional streams.
 
 pub mod client;
+mod client_defaults;
 pub mod codec;
 pub mod error;
 pub mod server;

@@ -84,7 +84,22 @@ fn fleet_prelude_surface_compiles_and_constructs() {
         TypeId::of::<RelayEnvelope>(),
         TypeId::of::<GatewayBridge>(),
         TypeId::of::<UpstreamFailover>(),
+        TypeId::of::<CodecFlags>(),
+        TypeId::of::<FeatureFlags>(),
+        TypeId::of::<RpcError>(),
+        TypeId::of::<RpcStatus>(),
+        TypeId::of::<RpcContext>(),
+        TypeId::of::<CancelToken>(),
+        TypeId::of::<HubEvent>(),
+        TypeId::of::<SessionEvent>(),
+        TypeId::of::<StaticEndpointResolver>(),
     ];
+    fn assert_sync<T: Sync + ?Sized>() {}
+    assert_sync::<dyn nexar::core::SendStream>();
+    assert_sync::<dyn nexar::core::RecvStream>();
+    assert_sync::<Box<dyn nexar::core::SendStream>>();
+    assert_sync::<Box<dyn nexar::core::RecvStream>>();
+    let _ = nexar::session::MAX_META_BYTES;
     let _ = TypeId::of::<nexar::rpc::RpcClient>();
     let _ = TypeId::of::<nexar::stream::StreamConfig>();
     let _ = TypeId::of::<nexar::relay::RelayRouter>();

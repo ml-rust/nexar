@@ -21,7 +21,9 @@ use crate::handshake::{
     RejectCode, SessionConnRole, handshake_dialer, handshake_listener_with_validator,
 };
 use crate::scheduler::{OutboundPermit, OutboundScheduler};
-use crate::session_forward::{SessionShared, clone_terminal_error, slot_conn, spawn_slot_tasks};
+use crate::session_forward::{
+    SessionShared, clone_terminal_error, recv_fair, slot_conn, spawn_slot_tasks,
+};
 
 /// Authenticated logical session supporting single-connection and class-isolated multi-connection modes.
 pub struct Session {
@@ -31,9 +33,12 @@ pub struct Session {
     transport_kind: TransportKind,
     mode: SessionMode,
     shared: Arc<SessionShared>,
-    bi_rx: AsyncMutex<[mpsc::Receiver<IncomingBi>; TrafficClass::COUNT]>,
-    uni_rx: AsyncMutex<[mpsc::Receiver<IncomingUni>; TrafficClass::COUNT]>,
-    dgram_rx: AsyncMutex<[mpsc::Receiver<IncomingDatagram>; TrafficClass::COUNT]>,
+    bi_rx: AsyncMutex<([mpsc::Receiver<IncomingBi>; TrafficClass::COUNT], usize)>,
+    uni_rx: AsyncMutex<([mpsc::Receiver<IncomingUni>; TrafficClass::COUNT], usize)>,
+    dgram_rx: AsyncMutex<(
+        [mpsc::Receiver<IncomingDatagram>; TrafficClass::COUNT],
+        usize,
+    )>,
 }
 
 impl Session {
@@ -85,9 +90,9 @@ impl Session {
             transport_kind,
             mode: config.mode,
             shared,
-            bi_rx: AsyncMutex::new(bi_rx),
-            uni_rx: AsyncMutex::new(uni_rx),
-            dgram_rx: AsyncMutex::new(dgram_rx),
+            bi_rx: AsyncMutex::new((bi_rx, 0)),
+            uni_rx: AsyncMutex::new((uni_rx, 0)),
+            dgram_rx: AsyncMutex::new((dgram_rx, 0)),
         }))
     }
 
@@ -408,21 +413,20 @@ impl Session {
 
     async fn recv_with_close<T>(
         &self,
-        rx_lock: &AsyncMutex<[mpsc::Receiver<T>; TrafficClass::COUNT]>,
+        rx_lock: &AsyncMutex<([mpsc::Receiver<T>; TrafficClass::COUNT], usize)>,
     ) -> Result<T> {
-        let mut rxs = rx_lock.lock().await;
+        let mut guard = rx_lock.lock().await;
         let mut closed_rx = self.shared.close_rx.clone();
         if let Some(err) = closed_rx.borrow().as_ref() {
             return Err(clone_terminal_error(err));
         }
-        let [ctrl, data, bulk, telem] = &mut *rxs;
+        let (rxs, cursor) = &mut *guard;
         tokio::select! {
             biased;
             _ = closed_rx.changed() => Err(self.shared.terminal_error()),
-            maybe_item = ctrl.recv() => maybe_item.ok_or_else(|| self.shared.terminal_error()),
-            maybe_item = data.recv() => maybe_item.ok_or_else(|| self.shared.terminal_error()),
-            maybe_item = bulk.recv() => maybe_item.ok_or_else(|| self.shared.terminal_error()),
-            maybe_item = telem.recv() => maybe_item.ok_or_else(|| self.shared.terminal_error()),
+            maybe_item = recv_fair(rxs, cursor) => {
+                maybe_item.ok_or_else(|| self.shared.terminal_error())
+            }
         }
     }
 

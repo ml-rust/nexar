@@ -79,8 +79,8 @@ pub use resolver::{
     EndpointResolver, ResolvedEndpoint, SrvRecord, StaticEndpointResolver, order_srv_records,
 };
 pub use rpc::{
-    CancelToken, CodecInfo, RawBytesCodec, RpcCallOptions, RpcClient, RpcCodec, RpcContext,
-    RpcError, RpcFrame, RpcMode, RpcRecvStream, RpcRouter, RpcSendStream, RpcServer,
+    CancelToken, CodecInfo, MAX_META_BYTES, RawBytesCodec, RpcCallOptions, RpcClient, RpcCodec,
+    RpcContext, RpcError, RpcFrame, RpcMode, RpcRecvStream, RpcRouter, RpcSendStream, RpcServer,
     RpcServerConfig, RpcServerWriter, RpcSessionHandle, RpcStatus, RpcStatusError, RpcUnaryReply,
 };
 pub use scheduler::{
