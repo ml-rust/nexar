@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use cyphr_core::{CryptoPolicy, ResourceLimits, SecretBytes};
 use cyphr_identity::PeerIdentityVerifier;
 use cyphr_keys::Signer;
@@ -156,7 +157,11 @@ pub fn extract_peer_claims_from_chain_with_limits(
     let inter_slices: Vec<&[u8]> = intermediates.iter().map(AsRef::as_ref).collect();
     let identity = verifier.verify_peer(end_entity.as_ref(), &inter_slices, purpose, now_unix)?;
     revocation.check_chain_revocation_der(certs, limits)?;
-    Ok(PeerClaims::from(&identity))
+    let cert_chain_der = certs
+        .iter()
+        .map(|cert| Bytes::copy_from_slice(cert.as_ref()))
+        .collect();
+    Ok(PeerClaims::from(&identity).with_cert_chain_der(cert_chain_der))
 }
 
 /// Extracts verified [`PeerClaims`] from an established `rustls` connection.
@@ -374,6 +379,8 @@ mod tests {
         assert_eq!(claims.peer_id, peer_id);
         assert_eq!(claims.workload_id, Some(WorkloadId::parse(spiffe).unwrap()));
         assert_eq!(claims.sans, vec!["worker.local"]);
+        assert_eq!(claims.cert_chain_der.len(), 1);
+        assert_eq!(claims.cert_chain_der[0].as_ref(), leaf.cert.der());
 
         hub.revoke_peer(peer_id);
         let err = extract_peer_claims_from_chain(

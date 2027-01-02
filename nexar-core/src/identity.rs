@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use bytes::Bytes;
 pub use cyphr_identity::{
     CertificateId, CertifiedIdentity, NodeId, PeerId, PeerIdentityVerifier, SpkiPin, TrustPolicy,
     WorkloadId,
@@ -26,6 +27,8 @@ pub struct PeerClaims {
     pub os_gid: Option<u32>,
     /// OS process ID from UDS `SO_PEERCRED`, if available.
     pub os_pid: Option<u32>,
+    /// DER-encoded peer certificate chain captured during TLS authentication.
+    pub cert_chain_der: Vec<Bytes>,
 }
 
 impl PeerClaims {
@@ -41,6 +44,7 @@ impl PeerClaims {
             os_uid: None,
             os_gid: None,
             os_pid: None,
+            cert_chain_der: Vec::new(),
         }
     }
 
@@ -80,6 +84,13 @@ impl PeerClaims {
         self.os_pid = pid;
         self
     }
+
+    /// Sets the DER-encoded peer certificate chain for live CRL re-checking.
+    #[must_use]
+    pub fn with_cert_chain_der(mut self, cert_chain_der: Vec<Bytes>) -> Self {
+        self.cert_chain_der = cert_chain_der;
+        self
+    }
 }
 
 impl From<&CertifiedIdentity> for PeerClaims {
@@ -105,6 +116,7 @@ impl From<&CertifiedIdentity> for PeerClaims {
             os_uid: None,
             os_gid: None,
             os_pid: None,
+            cert_chain_der: Vec::new(),
         }
     }
 }
@@ -162,7 +174,8 @@ mod tests {
             .with_workload_id(workload_id.clone())
             .with_spki_pin(pin)
             .with_sans(vec!["node-1.local".into()])
-            .with_os_creds(1000, 1000, Some(4242));
+            .with_os_creds(1000, 1000, Some(4242))
+            .with_cert_chain_der(vec![Bytes::from_static(b"der")]);
 
         assert_eq!(claims.peer_id, peer_id);
         assert_eq!(claims.node_id, Some(node_id));
@@ -172,6 +185,7 @@ mod tests {
         assert_eq!(claims.os_uid, Some(1000));
         assert_eq!(claims.os_gid, Some(1000));
         assert_eq!(claims.os_pid, Some(4242));
+        assert_eq!(claims.cert_chain_der, vec![Bytes::from_static(b"der")]);
     }
 
     #[test]

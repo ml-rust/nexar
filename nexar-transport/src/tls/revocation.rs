@@ -9,7 +9,7 @@ use arc_swap::ArcSwap;
 use cyphr_core::ResourceLimits;
 use cyphr_identity::PeerId;
 use cyphr_pki::{CrlFreshnessPolicy, CrlStore, ParsedCertificate, RevocationEvent, TrustAnchor};
-use nexar_core::{NexarError, Result};
+use nexar_core::{NexarError, PeerClaims, Result};
 use rustls_pki_types::CertificateDer;
 use tokio::sync::broadcast;
 
@@ -186,6 +186,51 @@ impl RevocationHub {
             .map_err(NexarError::from)
     }
 
+    /// Returns `true` if `claims` is revoked by the live `PeerId` blocklist or CRL store using
+    /// default [`ResourceLimits`].
+    ///
+    /// Fails closed (returns `true`) if any stored DER certificate fails to parse or the chain
+    /// exceeds default limits.
+    #[must_use]
+    pub fn is_claims_revoked(&self, claims: &PeerClaims) -> bool {
+        self.is_claims_revoked_with_limits(claims, &ResourceLimits::default())
+    }
+
+    /// Returns `true` if `claims` is revoked by the live `PeerId` blocklist or CRL store under
+    /// `limits`.
+    ///
+    /// Fails closed (returns `true`) if any stored DER certificate fails to parse or the chain
+    /// exceeds `limits`.
+    #[must_use]
+    pub fn is_claims_revoked_with_limits(
+        &self,
+        claims: &PeerClaims,
+        limits: &ResourceLimits,
+    ) -> bool {
+        if self.is_peer_revoked(&claims.peer_id) {
+            return true;
+        }
+        if claims.cert_chain_der.is_empty() {
+            return false;
+        }
+        if limits
+            .check_cert_chain_depth(claims.cert_chain_der.len())
+            .is_err()
+        {
+            return true;
+        }
+        for cert_der in &claims.cert_chain_der {
+            let Ok(parsed) = ParsedCertificate::parse_der(cert_der.as_ref(), limits) else {
+                return true;
+            };
+            let peer_id = PeerId::from_spki_sha256(parsed.spki_sha256());
+            if self.is_peer_revoked(&peer_id) || self.crl.is_revoked(&parsed) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Checks every certificate in `certs` against `limits`, the live CRL store, and `PeerId` blocklist.
     ///
     /// Returns [`NexarError::PeerRevoked`] naming the exact revoked certificate's `PeerId`
@@ -226,6 +271,7 @@ impl RevocationHub {
     clippy::indexing_slicing
 )]
 mod tests {
+    use bytes::Bytes;
     use cyphr_core::OsCsprng;
     use cyphr_keys::KeyAlgorithm;
     use cyphr_pki::{ClusterCa, LeafCertRequest};
@@ -318,5 +364,28 @@ mod tests {
             hub.check_chain_revocation_der(&bad, &limits),
             Err(NexarError::Tls(_))
         ));
+
+        let claims = PeerClaims::from_peer_id(leaf_peer)
+            .with_cert_chain_der(vec![Bytes::copy_from_slice(leaf.cert.der())]);
+        assert!(hub.is_claims_revoked(&claims));
+
+        let other_peer = PeerId::from_spki_sha256([0x99; 32]);
+        let clean_claims = PeerClaims::from_peer_id(other_peer);
+        assert!(!hub.is_claims_revoked(&clean_claims));
+
+        let malformed_claims = PeerClaims::from_peer_id(other_peer)
+            .with_cert_chain_der(vec![Bytes::from_static(b"not-valid-der")]);
+        assert!(hub.is_claims_revoked(&malformed_claims));
+
+        let deep_claims = PeerClaims::from_peer_id(other_peer).with_cert_chain_der(
+            (0..64)
+                .map(|_| Bytes::copy_from_slice(leaf.cert.der()))
+                .collect(),
+        );
+        let shallow = ResourceLimits {
+            max_cert_chain_depth: 2,
+            ..ResourceLimits::default()
+        };
+        assert!(hub.is_claims_revoked_with_limits(&deep_claims, &shallow));
     }
 }
