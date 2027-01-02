@@ -12,6 +12,8 @@ use cyphr_primitives::mac::HmacSha256;
 use nexar_core::{NexarError, Result};
 use nexar_transport::{RevocationHub, TlsConfig, TlsIdentity, current_unix_secs};
 
+use crate::discovery::seed_codec::encode_key_alg;
+
 /// Length in bytes of the random anti-replay challenge nonce.
 pub const CLUSTER_NONCE_LEN: usize = 32;
 
@@ -220,6 +222,12 @@ pub struct BootstrapAuthInput<'a> {
     pub worker_spki_der: &'a [u8],
     /// Optional preferred rank hint.
     pub rank_hint: Option<u32>,
+    /// Advertised dial address string bound into the proof.
+    pub advertise_addr: &'a str,
+    /// Worker TLS server name bound into the proof.
+    pub server_name: &'a str,
+    /// Worker signing key algorithm bound into the proof.
+    pub key_alg: KeyAlgorithm,
 }
 
 /// Parameters bound into the seed-to-worker `JoinCommit` HMAC transcript.
@@ -326,6 +334,9 @@ fn build_bootstrap_mac(token: &SecretBytes, input: BootstrapAuthInput<'_>) -> Re
         }
         None => mac.update(&[0u8]),
     }
+    feed_len_prefixed(&mut mac, input.advertise_addr.as_bytes());
+    feed_len_prefixed(&mut mac, input.server_name.as_bytes());
+    mac.update(&[encode_key_alg(input.key_alg)?]);
     Ok(mac)
 }
 

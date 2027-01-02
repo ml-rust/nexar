@@ -1,6 +1,7 @@
 //! Hierarchical 2D communicator combining intra-node GPU collectives with `nexar-cluster`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nexar_cluster::{Communicator, Rank};
 use nexar_core::{NexarError, Result};
@@ -15,6 +16,7 @@ pub struct HierarchicalComm {
     rail: Option<Communicator>,
     gpu: Arc<dyn GpuCollectiveBackend>,
     topo: NodeTopology,
+    reduce_scatter_seq: AtomicU64,
 }
 
 /// Forms a [`HierarchicalComm`] by discovering node topology and splitting an inter-node rail.
@@ -61,6 +63,7 @@ pub async fn form_hierarchical_comm(
         rail,
         gpu,
         topo,
+        reduce_scatter_seq: AtomicU64::new(0),
     })
 }
 
@@ -159,5 +162,9 @@ impl HierarchicalComm {
         self.rail
             .as_ref()
             .ok_or_else(|| NexarError::InvalidConfig("missing inter-node rail communicator".into()))
+    }
+
+    pub(crate) fn next_reduce_scatter_seq(&self) -> u64 {
+        self.reduce_scatter_seq.fetch_add(1, Ordering::Relaxed)
     }
 }

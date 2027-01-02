@@ -10,8 +10,14 @@ use nexar_core::{NexarError, Result};
 use crate::collectives::scale_device_avg;
 use crate::comm::HierarchicalComm;
 
-const REDUCE_SCATTER_TAG_UP: u64 = 0x4E43_434C_0001_0001;
-const REDUCE_SCATTER_TAG_DOWN: u64 = 0x4E43_434C_0001_0002;
+const REDUCE_SCATTER_TAG_BASE: u64 = 0x4E43_0000_0000_0000;
+const REDUCE_SCATTER_SEQ_MASK: u64 = 0x0000_7FFF_FFFF_FFFF;
+
+#[must_use]
+const fn reduce_scatter_tags(seq: u64) -> (u64, u64) {
+    let base = REDUCE_SCATTER_TAG_BASE | ((seq & REDUCE_SCATTER_SEQ_MASK) << 1);
+    (base, base | 1)
+}
 
 fn permute_node_order_to_global(
     src: &[u8],
@@ -216,10 +222,11 @@ impl HierarchicalComm {
             adapter.stage_to_host(send_ptr as *const u8, total_count, dtype, &mut local_buf)?;
         }
 
+        let (tag_up, tag_down) = reduce_scatter_tags(self.next_reduce_scatter_seq());
         let my_chunk = if self.is_lead() {
             let mut node_acc = local_buf;
             for &peer in self.topology().local_ranks.iter().skip(1) {
-                let incoming = self.world().recv(peer, REDUCE_SCATTER_TAG_UP).await?;
+                let incoming = self.world().recv(peer, tag_up).await?;
                 reduce_bytes(&mut node_acc, &incoming, dtype, combine)?;
             }
             let rail = self.require_lead_rail()?;
@@ -242,21 +249,17 @@ impl HierarchicalComm {
             for &peer in self.topology().local_ranks.iter().skip(1) {
                 let slice = chunk_slice(&reduced, peer, chunk_bytes)?;
                 self.world()
-                    .send(peer, REDUCE_SCATTER_TAG_DOWN, Bytes::copy_from_slice(slice))
+                    .send(peer, tag_down, Bytes::copy_from_slice(slice))
                     .await?;
             }
             chunk_slice(&reduced, self.rank(), chunk_bytes)?.to_vec()
         } else {
             self.world()
-                .send(
-                    self.topology().lead_rank,
-                    REDUCE_SCATTER_TAG_UP,
-                    Bytes::from(local_buf),
-                )
+                .send(self.topology().lead_rank, tag_up, Bytes::from(local_buf))
                 .await?;
             let chunk = self
                 .world()
-                .recv(self.topology().lead_rank, REDUCE_SCATTER_TAG_DOWN)
+                .recv(self.topology().lead_rank, tag_down)
                 .await?;
             if chunk.len() != chunk_bytes {
                 return Err(NexarError::DecodeFailed(format!(
@@ -272,5 +275,25 @@ impl HierarchicalComm {
             adapter.scatter_from_host(&my_chunk, recv_ptr as *mut u8, count, dtype)?;
         }
         self.gpu().synchronize()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduce_scatter_tags_are_unique_and_namespaced() {
+        let (up0, down0) = reduce_scatter_tags(0);
+        let (up1, down1) = reduce_scatter_tags(1);
+        let (up_max, down_max) = reduce_scatter_tags(REDUCE_SCATTER_SEQ_MASK);
+        let (up_wrap, _) = reduce_scatter_tags(REDUCE_SCATTER_SEQ_MASK + 1);
+        assert_ne!(up0, down0);
+        assert_ne!(up0, up1);
+        assert_ne!(down0, down1);
+        assert_ne!(up_max, down_max);
+        assert_eq!(up_wrap, up0);
+        assert_eq!(up_max & 0xFFFF_0000_0000_0000, REDUCE_SCATTER_TAG_BASE);
+        assert_eq!(down_max & 0xFFFF_0000_0000_0000, REDUCE_SCATTER_TAG_BASE);
     }
 }

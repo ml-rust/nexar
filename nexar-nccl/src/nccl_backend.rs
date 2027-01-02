@@ -81,6 +81,7 @@ fn id_to_sys(id: &Id) -> sys::ncclUniqueId {
 struct NcclHandle {
     comm: sys::ncclComm_t,
     stream: Arc<CudaStream>,
+    failed: bool,
 }
 
 // SAFETY: `NcclHandle` is always accessed under `Mutex<NcclHandle>` so `ncclComm_t` is never
@@ -101,14 +102,17 @@ impl NcclHandle {
     }
 
     #[allow(unsafe_code)]
-    fn synchronize_stream(&self) -> Result<()> {
+    fn synchronize_stream(&mut self) -> Result<()> {
         self.bind()?;
         // SAFETY: `self.stream` remains alive for the duration of `self`.
-        unsafe {
+        let res = unsafe {
             cudarc::driver::result::stream::synchronize(self.stream.cu_stream() as _)
-                .map_err(|err| NexarError::transport(format!("CUDA sync failed: {err}")))?;
+                .map_err(|err| NexarError::transport(format!("CUDA sync failed: {err}")))
+        };
+        if res.is_err() {
+            self.failed = true;
         }
-        Ok(())
+        res
     }
 }
 
@@ -118,7 +122,11 @@ impl Drop for NcclHandle {
         let _ = self.bind();
         // SAFETY: `self.comm` was initialized by `nccl::comm_init_rank` and dropped once.
         unsafe {
-            let _ = nccl::comm_abort(self.comm);
+            if self.failed {
+                let _ = nccl::comm_abort(self.comm);
+            } else {
+                let _ = nccl::comm_destroy(self.comm);
+            }
         }
     }
 }
@@ -166,6 +174,7 @@ impl NcclGpuBackend {
             let handle = NcclHandle {
                 comm: comm.assume_init(),
                 stream: Arc::clone(&stream),
+                failed: false,
             };
             Ok(Self {
                 handle: Arc::new(Mutex::new(handle)),
@@ -214,11 +223,11 @@ impl GpuCollectiveBackend for NcclGpuBackend {
         Box::pin(async move {
             let nccl_op = try_to_nccl_op(op)?;
             run_blocking(move || {
-                let guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.bind()?;
                 let raw = ptr as *mut c_void;
                 // SAFETY: Caller guarantees `ptr` is a valid device buffer for `count` elements.
-                unsafe {
+                let res = unsafe {
                     nccl::all_reduce(
                         raw as *const c_void,
                         raw,
@@ -230,7 +239,11 @@ impl GpuCollectiveBackend for NcclGpuBackend {
                     )
                     .map_err(|err| {
                         NexarError::transport(format!("NCCL all_reduce failed: {err:?}"))
-                    })?;
+                    })
+                };
+                if let Err(err) = res {
+                    guard.failed = true;
+                    return Err(err);
                 }
                 guard.synchronize_stream()
             })
@@ -251,11 +264,11 @@ impl GpuCollectiveBackend for NcclGpuBackend {
             let root = i32::try_from(local_root)
                 .map_err(|_| NexarError::InvalidConfig("local_root exceeds i32".into()))?;
             run_blocking(move || {
-                let guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.bind()?;
                 let raw = ptr as *mut c_void;
                 // SAFETY: Caller guarantees `ptr` is a valid device buffer for `count` elements.
-                unsafe {
+                let res = unsafe {
                     nccl::broadcast(
                         raw as *const c_void,
                         raw,
@@ -265,9 +278,11 @@ impl GpuCollectiveBackend for NcclGpuBackend {
                         guard.comm,
                         guard.cu_stream(),
                     )
-                    .map_err(|err| {
-                        NexarError::transport(format!("NCCL broadcast failed: {err:?}"))
-                    })?;
+                    .map_err(|err| NexarError::transport(format!("NCCL broadcast failed: {err:?}")))
+                };
+                if let Err(err) = res {
+                    guard.failed = true;
+                    return Err(err);
                 }
                 guard.synchronize_stream()
             })
@@ -286,10 +301,10 @@ impl GpuCollectiveBackend for NcclGpuBackend {
         let handle = Arc::clone(&self.handle);
         Box::pin(async move {
             run_blocking(move || {
-                let guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.bind()?;
                 // SAFETY: Caller guarantees send/recv device buffer bounds.
-                unsafe {
+                let res = unsafe {
                     nccl::all_gather(
                         send_ptr as *const c_void,
                         recv_ptr as *mut c_void,
@@ -300,7 +315,11 @@ impl GpuCollectiveBackend for NcclGpuBackend {
                     )
                     .map_err(|err| {
                         NexarError::transport(format!("NCCL all_gather failed: {err:?}"))
-                    })?;
+                    })
+                };
+                if let Err(err) = res {
+                    guard.failed = true;
+                    return Err(err);
                 }
                 guard.synchronize_stream()
             })
@@ -323,11 +342,11 @@ impl GpuCollectiveBackend for NcclGpuBackend {
             let root = i32::try_from(local_root)
                 .map_err(|_| NexarError::InvalidConfig("local_root exceeds i32".into()))?;
             run_blocking(move || {
-                let guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.bind()?;
                 let raw = ptr as *mut c_void;
                 // SAFETY: Caller guarantees `ptr` is a valid device buffer for `count` elements.
-                unsafe {
+                let res = unsafe {
                     nccl::reduce(
                         raw as *const c_void,
                         raw,
@@ -338,7 +357,11 @@ impl GpuCollectiveBackend for NcclGpuBackend {
                         guard.comm,
                         guard.cu_stream(),
                     )
-                    .map_err(|err| NexarError::transport(format!("NCCL reduce failed: {err:?}")))?;
+                    .map_err(|err| NexarError::transport(format!("NCCL reduce failed: {err:?}")))
+                };
+                if let Err(err) = res {
+                    guard.failed = true;
+                    return Err(err);
                 }
                 guard.synchronize_stream()
             })
@@ -359,10 +382,10 @@ impl GpuCollectiveBackend for NcclGpuBackend {
         Box::pin(async move {
             let nccl_op = try_to_nccl_op(op)?;
             run_blocking(move || {
-                let guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.bind()?;
                 // SAFETY: Caller guarantees send/recv device buffer bounds.
-                unsafe {
+                let res = unsafe {
                     nccl::reduce_scatter(
                         send_ptr as *const c_void,
                         recv_ptr as *mut c_void,
@@ -374,7 +397,11 @@ impl GpuCollectiveBackend for NcclGpuBackend {
                     )
                     .map_err(|err| {
                         NexarError::transport(format!("NCCL reduce_scatter failed: {err:?}"))
-                    })?;
+                    })
+                };
+                if let Err(err) = res {
+                    guard.failed = true;
+                    return Err(err);
                 }
                 guard.synchronize_stream()
             })
@@ -390,7 +417,7 @@ impl GpuCollectiveBackend for NcclGpuBackend {
         let handle = Arc::clone(&self.handle);
         Box::pin(async move {
             run_blocking(move || {
-                let guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.synchronize_stream()
             })
             .await
@@ -398,7 +425,7 @@ impl GpuCollectiveBackend for NcclGpuBackend {
     }
 
     fn synchronize(&self) -> Result<()> {
-        let guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
         guard.synchronize_stream()
     }
 }

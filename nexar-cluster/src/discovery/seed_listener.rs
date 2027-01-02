@@ -1,7 +1,8 @@
 //! TCP listener wrapper for [`SeedServer`] with bounded concurrency and safe draining.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nexar_core::{NexarError, Result};
@@ -13,6 +14,41 @@ use crate::discovery::seed_server::{SeedServer, SeedServerConfig};
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(25);
 const MAX_FORMATION_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+const MAX_CONNS_PER_IP: usize = 8;
+
+struct PerIpGuard {
+    ip: IpAddr,
+    map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl PerIpGuard {
+    fn try_acquire(
+        map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+        ip: IpAddr,
+        limit: usize,
+    ) -> Option<Self> {
+        let mut counts = map.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= limit {
+            return None;
+        }
+        *entry = entry.saturating_add(1);
+        drop(counts);
+        Some(Self { ip, map })
+    }
+}
+
+impl Drop for PerIpGuard {
+    fn drop(&mut self) {
+        let mut counts = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
 
 /// TCP-bound [`SeedServer`] ready to serve incoming worker bootstrap connections.
 pub struct BoundSeedServer {
@@ -66,6 +102,8 @@ impl BoundSeedServer {
             .saturating_mul(4)
             .clamp(16, 1024);
         let conn_sem = Arc::new(Semaphore::new(max_conns));
+        let active_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let capped_timeout = self.server.formation_timeout.min(MAX_FORMATION_DURATION);
         let deadline = tokio::time::Instant::now()
             .checked_add(capped_timeout)
@@ -91,19 +129,29 @@ impl BoundSeedServer {
                 }
                 _ = tasks.join_next(), if !tasks.is_empty() => {}
                 accepted = self.listener.accept() => {
-                    let (stream, _peer) = match accepted {
+                    let (stream, peer) = match accepted {
                         Ok(pair) => pair,
                         Err(_) => {
                             tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                             continue;
                         }
                     };
+                    let Some(ip_guard) = PerIpGuard::try_acquire(
+                        Arc::clone(&active_per_ip),
+                        peer.ip().to_canonical(),
+                        MAX_CONNS_PER_IP,
+                    ) else {
+                        drop(stream);
+                        continue;
+                    };
                     let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                        drop(ip_guard);
                         drop(stream);
                         continue;
                     };
                     let srv = Arc::clone(&self.server);
                     tasks.spawn(async move {
+                        let _ip_guard = ip_guard;
                         let _permit = permit;
                         let _ = srv.handle_channel(Box::new(stream)).await;
                     });

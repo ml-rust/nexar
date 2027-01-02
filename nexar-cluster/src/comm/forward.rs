@@ -9,12 +9,12 @@ use bytes::Bytes;
 use cyphr_identity::PeerId;
 use nexar_core::{Endpoint, NexarError, Priority, Result, TrafficClass};
 use nexar_session::Session;
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::comm::accelerators::AcceleratorRegistry;
-use crate::comm::forward_loop::run_neighbor_forwarder;
+use crate::comm::forward_loop::{ForwardPermits, run_neighbor_forwarder};
 use crate::comm::wire::{ClusterFrameHeader, MsgKind, write_cluster_frame};
 use crate::discovery::PeerDescriptor;
 use crate::rank::Rank;
@@ -172,7 +172,7 @@ pub(crate) struct CommRoot {
     pub(crate) peer_to_rank: BTreeMap<PeerId, Rank>,
     pub(crate) neighbors: BTreeMap<Rank, Arc<Session>>,
     pub(crate) accelerators: AcceleratorRegistry,
-    pub(crate) global_read_sem: Arc<Semaphore>,
+    pub(crate) global_permits: ForwardPermits,
     pub(crate) inbox: Mutex<InboxState>,
     pub(crate) inbox_notify: Notify,
     pub(crate) shutdown_flag: AtomicBool,
@@ -220,7 +220,7 @@ impl CommRoot {
             peer_to_rank,
             neighbors,
             accelerators: AcceleratorRegistry::new(),
-            global_read_sem: Arc::new(Semaphore::new(MAX_GLOBAL_STREAM_READS)),
+            global_permits: ForwardPermits::new(),
             inbox: Mutex::new(InboxState::new()),
             inbox_notify: Notify::new(),
             shutdown_flag: AtomicBool::new(false),
@@ -449,10 +449,11 @@ impl CommRoot {
         for (&neighbor_rank, session) in &self.neighbors {
             let weak_root = Arc::downgrade(self);
             let sess = Arc::clone(session);
-            let global_sem = Arc::clone(&self.global_read_sem);
+            let global_permits = self.global_permits.clone();
             let stop_rx = self.stop_rx.clone();
             let handle = tokio::spawn(async move {
-                run_neighbor_forwarder(weak_root, neighbor_rank, sess, global_sem, stop_rx).await;
+                run_neighbor_forwarder(weak_root, neighbor_rank, sess, global_permits, stop_rx)
+                    .await;
             });
             tasks.push(handle);
         }

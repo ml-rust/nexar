@@ -13,6 +13,7 @@ use crate::rank::Rank;
 const KIND_CHALLENGE: u8 = 1;
 const KIND_JOIN_REQUEST: u8 = 2;
 const KIND_JOIN_COMMIT: u8 = 3;
+const KIND_JOIN_REJECT: u8 = 4;
 const MIN_ENCODED_PEER_BYTES: usize = 42;
 
 /// Serializes `peers` into canonical bytes used both on the wire and in `commit_mac`.
@@ -29,8 +30,6 @@ pub(crate) fn encode_wire_peers(peers: &[WirePeer]) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-
-const KIND_JOIN_REJECT: u8 = 4;
 
 pub(crate) fn encode_message(msg: &SeedMessage) -> Result<(u8, Vec<u8>)> {
     let mut out = Vec::new();
@@ -179,7 +178,7 @@ pub(crate) fn decode_message(kind: u8, payload: &[u8]) -> Result<SeedMessage> {
     Ok(msg)
 }
 
-fn encode_key_alg(alg: KeyAlgorithm) -> Result<u8> {
+pub(crate) fn encode_key_alg(alg: KeyAlgorithm) -> Result<u8> {
     match alg {
         KeyAlgorithm::Ed25519 => Ok(1),
         KeyAlgorithm::EcdsaP256 => Ok(2),

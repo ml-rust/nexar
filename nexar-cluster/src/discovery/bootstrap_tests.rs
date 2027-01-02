@@ -22,6 +22,9 @@ fn bootstrap_hmac_roundtrip_and_binding_checks() {
         ca_cert_der: b"ca-der",
         worker_spki_der: b"spki",
         rank_hint: Some(1),
+        advertise_addr: "127.0.0.1:9000",
+        server_name: "worker-0.local",
+        key_alg: KeyAlgorithm::Ed25519,
     };
     let tag = compute_bootstrap_hmac(&token, input).unwrap();
     verify_bootstrap_hmac(&token, input, &tag).unwrap();
@@ -88,6 +91,39 @@ fn bootstrap_hmac_roundtrip_and_binding_checks() {
             &token,
             BootstrapAuthInput {
                 cluster_nonce: &cn2,
+                ..input
+            },
+            &tag
+        ),
+        Err(NexarError::AuthFailed(_))
+    ));
+    assert!(matches!(
+        verify_bootstrap_hmac(
+            &token,
+            BootstrapAuthInput {
+                advertise_addr: "127.0.0.1:9999",
+                ..input
+            },
+            &tag
+        ),
+        Err(NexarError::AuthFailed(_))
+    ));
+    assert!(matches!(
+        verify_bootstrap_hmac(
+            &token,
+            BootstrapAuthInput {
+                server_name: "evil.local",
+                ..input
+            },
+            &tag
+        ),
+        Err(NexarError::AuthFailed(_))
+    ));
+    assert!(matches!(
+        verify_bootstrap_hmac(
+            &token,
+            BootstrapAuthInput {
+                key_alg: KeyAlgorithm::EcdsaP256,
                 ..input
             },
             &tag

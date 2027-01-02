@@ -240,6 +240,9 @@ impl SeedServer {
             ca_cert_der: &ca_cert_der,
             worker_spki_der: &spki_der,
             rank_hint,
+            advertise_addr: &advertise_addr,
+            server_name: &server_name,
+            key_alg,
         };
         if let Err(err) = verify_bootstrap_hmac(&self.token, auth_input, &auth_tag) {
             self.rejected_auth.fetch_add(1, Ordering::AcqRel);

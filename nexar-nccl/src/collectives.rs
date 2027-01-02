@@ -241,22 +241,14 @@ impl HierarchicalComm {
         self.gpu().synchronize()
     }
 
-    /// Two-level barrier across local GPU ranks and inter-node leads.
+    /// Two-level barrier synchronizing local GPU ranks and performing a full world rendezvous.
     ///
     /// # Errors
     ///
-    /// Returns backend or rail communicator errors.
+    /// Returns backend or world communicator errors.
     pub async fn barrier(&self) -> Result<()> {
         self.gpu().barrier().await?;
         self.gpu().synchronize()?;
-        if !self.is_single_node() {
-            if self.is_lead() {
-                let rail = self.require_lead_rail()?;
-                rail.barrier().await?;
-            }
-            self.gpu().barrier().await?;
-            self.gpu().synchronize()?;
-        }
-        Ok(())
+        self.world().barrier().await
     }
 }

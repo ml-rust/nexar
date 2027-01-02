@@ -206,6 +206,9 @@ impl DiscoveryProvider for SeedDiscovery {
                     ca_cert_der: &ca_cert_der,
                     worker_spki_der: &spki_der,
                     rank_hint,
+                    advertise_addr: &advertise_addr,
+                    server_name: &self.server_name,
+                    key_alg: self.key_alg,
                 },
             )?;
 

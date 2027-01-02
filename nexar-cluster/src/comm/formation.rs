@@ -281,6 +281,7 @@ async fn accept_all_neighbors(
     };
     let mut endpoint_guard = EndpointCloseGuard(Some(endpoint));
     let mut sessions = BTreeMap::new();
+    let mut in_flight: JoinSet<Result<(Rank, Arc<Session>)>> = JoinSet::new();
     let timeout_ms = u64::try_from(config.handshake_timeout.as_millis()).unwrap_or(u64::MAX);
     let session_config = config.session_config;
 
@@ -289,33 +290,62 @@ async fn accept_all_neighbors(
             let Some(endpoint) = endpoint_guard.0.as_ref() else {
                 break;
             };
-            let conn = tokio::time::timeout_at(deadline, endpoint.accept())
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(NexarError::Timeout {
+                        stage: "cluster_accept_neighbors",
+                        timeout_ms,
+                    });
+                }
+                joined = in_flight.join_next(), if !in_flight.is_empty() => {
+                    if let Some(res) = joined {
+                        let (rank, session) = res.map_err(|err| {
+                            NexarError::transport(format!("neighbor accept task failed: {err}"))
+                        })??;
+                        sessions.insert(rank, session);
+                    }
+                }
+                accepted = endpoint.accept() => {
+                    let conn = accepted?;
+                    let peer_id = conn.peer_claims().peer_id;
+                    let Some(peer_rank) = membership.rank_of(&peer_id) else {
+                        warn!(peer_id = %peer_id, "rejecting unknown peer during cluster formation");
+                        conn.close(1, "unknown cluster peer");
+                        continue;
+                    };
+                    if !remaining.remove(&peer_rank) {
+                        warn!(rank = %peer_rank, peer_id = %peer_id, "rejecting unexpected or duplicate neighbor");
+                        conn.close(1, "unexpected cluster neighbor");
+                        continue;
+                    }
+                    in_flight.spawn(async move {
+                        let session = tokio::time::timeout_at(
+                            deadline,
+                            Session::accept_single(conn, &caps, session_config),
+                        )
+                        .await
+                        .map_err(|_| NexarError::Timeout {
+                            stage: "cluster_session_accept",
+                            timeout_ms,
+                        })??;
+                        Ok((peer_rank, session))
+                    });
+                }
+            }
+        }
+        while !in_flight.is_empty() {
+            let joined = tokio::time::timeout_at(deadline, in_flight.join_next())
                 .await
                 .map_err(|_| NexarError::Timeout {
-                    stage: "cluster_accept_neighbors",
+                    stage: "cluster_session_accept",
                     timeout_ms,
+                })?;
+            if let Some(res) = joined {
+                let (rank, session) = res.map_err(|err| {
+                    NexarError::transport(format!("neighbor accept task failed: {err}"))
                 })??;
-            let peer_id = conn.peer_claims().peer_id;
-            let Some(peer_rank) = membership.rank_of(&peer_id) else {
-                warn!(peer_id = %peer_id, "rejecting unknown peer during cluster formation");
-                conn.close(1, "unknown cluster peer");
-                continue;
-            };
-            if !remaining.remove(&peer_rank) {
-                warn!(rank = %peer_rank, peer_id = %peer_id, "rejecting unexpected or duplicate neighbor");
-                conn.close(1, "unexpected cluster neighbor");
-                continue;
+                sessions.insert(rank, session);
             }
-            let session = tokio::time::timeout_at(
-                deadline,
-                Session::accept_single(conn, &caps, session_config),
-            )
-            .await
-            .map_err(|_| NexarError::Timeout {
-                stage: "cluster_session_accept",
-                timeout_ms,
-            })??;
-            sessions.insert(peer_rank, session);
         }
         Ok::<(), NexarError>(())
     }
