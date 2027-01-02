@@ -31,17 +31,18 @@ indexing_slicing = "deny"
 nexar = { version = "0.4", path = "nexar" }
 nexar-core = { version = "0.4", path = "nexar-core" }
 nexar-sim = { version = "0.4", path = "nexar-sim" }
+nexar-transport = { version = "0.4", path = "nexar-transport" }
 arc-swap = "1"
 bytes = "1"
 h2 = "0.4"
 http = "1"
-cyphr-core = { version = "0.1", default-features = false }
-cyphr-identity = { version = "0.1", default-features = false }
-cyphr-keys = { version = "0.1", default-features = false }
-cyphr-pki = { version = "0.1", default-features = false }
-cyphr-primitives = { version = "0.1", default-features = false }
-cyphr-quic = { version = "0.1", default-features = false }
-cyphr-tls = { version = "0.1", default-features = false }
+cyphr-core = { version = "0.1.1", default-features = false }
+cyphr-identity = { version = "0.1.1", default-features = false }
+cyphr-keys = { version = "0.1.1", default-features = false }
+cyphr-pki = { version = "0.1.1", default-features = false }
+cyphr-primitives = { version = "0.1.1", default-features = false }
+cyphr-quic = { version = "0.1.1", default-features = false }
+cyphr-tls = { version = "0.1.1", default-features = false }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "bloom"] }
 quinn-proto = { version = "0.11", default-features = false }
 rustix = { version = "1", default-features = false, features = ["fs", "mm", "process", "std"] }

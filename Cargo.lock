@@ -438,9 +438,9 @@ dependencies = [
 
 [[package]]
 name = "cyphr-core"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eefc6e760fc63bcf7a83a58c1eb78814d9dba7b00125ac2e39ab30422db00be9"
+checksum = "3879d6cc5b690a74b3b71adcf764f7f383da6136632e068f7841978e31ddcaad"
 dependencies = [
  "cyphr-platform",
  "getrandom 0.4.4",
@@ -452,10 +452,11 @@ dependencies = [
 
 [[package]]
 name = "cyphr-identity"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d7c749952597454b9bc81542d2c71d3a7f257af701ed0c40f8e471cd3c8dff6"
+checksum = "767b1da4669692df97f810681b018b1cf1d8dbf23e1a105eda980e7daeb239be"
 dependencies = [
+ "arc-swap",
  "cyphr-core",
  "cyphr-keys",
  "cyphr-pki",
@@ -464,9 +465,9 @@ dependencies = [
 
 [[package]]
 name = "cyphr-keys"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ded407600f9b1e027ea9751ac4e3fce6ec54bbe6c3b1e1d627acaa94bbf29d8"
+checksum = "4bbf7af086f3d82d8296ddb567cd1f31bdc5ca62e1f4d4f1d522be628d0f32c0"
 dependencies = [
  "cyphr-core",
  "cyphr-primitives",
@@ -476,9 +477,9 @@ dependencies = [
 
 [[package]]
 name = "cyphr-pki"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0cd69d21e6f3d54c713e6f6300e89047734a9115e1c674c7e9f83e470e6eaa7"
+checksum = "537ba9834c3f39ffe85c062dc16d14a4bc20b08334a7ac9f3211e2ee6c47f58d"
 dependencies = [
  "arc-swap",
  "cyphr-core",
@@ -496,18 +497,18 @@ dependencies = [
 
 [[package]]
 name = "cyphr-platform"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5301f633be7bb0d2afba650bc7fbf23547e13661f80aa130df3dc1f08108665a"
+checksum = "93420890568055a8c321a78813cf2d23d7c1de6d189c0a740ca95c757bfaf727"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "cyphr-primitives"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ada4b9ba488fe383d2c938fee3230d7b73034664b3689e1df2e9446354f37a11"
+checksum = "a47d3ad8edcffa873d48a0f636c55c280a543582826e22f4b7588bb31c92adea"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -527,6 +528,7 @@ dependencies = [
  "sha3",
  "shake",
  "signature",
+ "siphasher",
  "spki",
  "x25519-dalek",
  "zeroize",
@@ -534,9 +536,9 @@ dependencies = [
 
 [[package]]
 name = "cyphr-quic"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8121d9392606c6d14600a206d1bdd72b2940c74313346527e27f3424378ead16"
+checksum = "e4112eb59200d7dbb50684f3bd68a0aaac7927e3aece7bd1a94dd699cdb9e9a7"
 dependencies = [
  "bytes",
  "cyphr-core",
@@ -551,9 +553,9 @@ dependencies = [
 
 [[package]]
 name = "cyphr-tls"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "101fcdbedec88f161f99b70b1bb7aa1bec3044432643507b8e94545f8caf0e51"
+checksum = "e147f4b1a3be91b2c89736a03d712dd6f7dae81f581890f3ff694982994c6e00"
 dependencies = [
  "aes",
  "arc-swap",
@@ -1315,6 +1317,19 @@ dependencies = [
 [[package]]
 name = "nexar-session"
 version = "0.4.0"
+dependencies = [
+ "bytes",
+ "cyphr-core",
+ "cyphr-identity",
+ "cyphr-keys",
+ "cyphr-pki",
+ "cyphr-tls",
+ "nexar-core",
+ "nexar-sim",
+ "nexar-transport",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "nexar-sim"
