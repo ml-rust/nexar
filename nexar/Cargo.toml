@@ -36,3 +36,16 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "ne
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "transport_matrix"
+harness = false
+
+[[bench]]
+name = "fleet_slo"
+harness = false
+
+[[bench]]
+name = "cluster_collectives"
+harness = false
+required-features = ["cluster"]
