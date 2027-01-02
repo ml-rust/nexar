@@ -2,10 +2,10 @@
 
 # nexar
 
-<h3>Pure-Rust encrypted transport, sessions, RPC, verified streaming, and distributed collectives.</h3>
+<h3>Pure-Rust encrypted networking, RPC, verified streaming, and distributed collectives.</h3>
 
 <p>
-Built on <code>cyphr 0.1.1</code> with post-quantum hybrid TLS 1.3 and QUIC. Zero C/C++ crypto or compression dependencies in <code>nexar --features full</code>.
+Built with post-quantum hybrid TLS 1.3 and QUIC. Zero C or C++ cryptography or compression dependencies, even with all features enabled.
 </p>
 
 <p>
@@ -39,48 +39,54 @@ Built on <code>cyphr 0.1.1</code> with post-quantum hybrid TLS 1.3 and QUIC. Zer
 
 </div>
 
-Nexar `0.4.0` is a clean-slate Rust distributed networking stack (edition `2024`, MSRV `1.95`). It serves two workloads from one layered workspace:
+Nexar is a pure-Rust networking stack for encrypted communication between services, devices, and compute nodes. It builds cleanly without a C compiler, system TLS library, or native compression library.
 
-- **Fleet communication (`fleet`, default):** persistent mTLS sessions, storm-protected hubs, 4-mode async RPC, BLAKE3 Merkle-verified streaming, and topic-routed relay with artifact caching.
-- **Cluster collectives (`cluster`, opt-in):** seed-coordinated peer meshes, 11 collective operations, SIMD reductions, gradient compression, fault recovery, and elastic join/leave.
+Choose the profile that matches your workload:
 
-Zero C/C++ crypto or compression crates are linked under `nexar --features full`. The repository lives at [github.com/mata-my/nexar](https://github.com/mata-my/nexar).
+- **Fleet communication (default):** For many agents, servers, or edge devices talking to central hubs. Gives you long-lived mutual TLS sessions, connection-storm protection, live certificate revocation, four-mode async RPC, resumable verified file streaming, and topic-based message relay with caching.
+- **Distributed compute clusters (opt-in):** For training jobs and multi-node compute. Adds peer discovery, mesh and sparse topologies, eleven collective operations, SIMD reductions, gradient compression, automatic fault recovery, and elastic node join and leave.
+
+The source repository lives at [github.com/mata-my/nexar](https://github.com/mata-my/nexar).
+
+## Why Pure Rust
+
+C and C++ cryptography and compression dependencies slow down cross-compilation, complicate security audits, and require system libraries on every build target. Nexar uses pure-Rust post-quantum hybrid TLS 1.3, QUIC, hashing, and compression across its entire default and full feature sets. You get memory safety and reproducible builds with a single Cargo command.
 
 ## Workspace
 
-| Crate | Purpose | Publish |
+| Crate | Purpose | Published |
 | --- | --- | --- |
-| `nexar-core` | Pure types, wire constants, identity claims, capability negotiation, and transport traits | yes |
-| `nexar-transport` | Encrypted QUIC, TCP+TLS, HTTP/2 tunnel, local IPC, and Happy Eyeballs transports | yes |
-| `nexar-session` | `Session`, `SessionHub`, `SessionClient`, 4-mode RPC, `VerifiedStream`, `RelayRouter`, and `ArtifactCache` | yes |
-| `nexar-cluster` | Discovery, topology, 11 collectives, SIMD reductions, TopK/RandomK, recovery, and elastic membership | yes |
-| `nexar-rdma` | Pure-Rust Linux `uverbs` discovery boundary and `RdmaBulkAccelerator` adapter | yes |
-| `nexar-nccl` | Hierarchical GPU communicator combining an intra-node backend with `nexar-cluster` | yes |
-| `nexar` | Thin umbrella facade exposing feature-gated profiles | yes |
-| `nexar-sim` | Deterministic in-memory simulation network for tests and benchmarks | no |
+| `nexar-core` | Shared data types, wire constants, identity claims, capability negotiation, and transport traits | Yes |
+| `nexar-transport` | Encrypted QUIC, TCP with TLS, HTTP/2 proxy tunnel, local IPC, and automatic transport selection | Yes |
+| `nexar-session` | Authenticated sessions, hubs, persistent clients, async RPC, verified streaming, relay routing, and artifact caching | Yes |
+| `nexar-cluster` | Peer discovery, topologies, eleven collectives, SIMD reductions, gradient compression, fault recovery, and elastic membership | Yes |
+| `nexar-rdma` | Pure-Rust Linux InfiniBand device discovery and typed bulk accelerator adapter | Yes |
+| `nexar-nccl` | Hierarchical GPU collective communicator over an intra-node backend and cluster mesh | Yes |
+| `nexar` | Main facade crate exposing feature-gated profiles | Yes |
+| `nexar-sim` | Deterministic in-memory network simulator for tests and benchmarks | No |
 
 ## Transports
 
-| Transport | Wire / Medium | Notes |
+| Transport | How it connects | Best for |
 | --- | --- | --- |
-| `QuicTransport` | QUIC over UDP (`quinn` + `cyphr-quic`) | Native multiplexed streams, datagrams, and PQ-hybrid mTLS 1.3 |
-| `TcpTlsTransport` | Framed TCP over `tokio-rustls` + `cyphr-tls` | Priority-scheduled multiplexed streams with PQ-hybrid mTLS 1.3 |
-| `Http2TunnelTransport` | HTTP/2 CONNECT tunnel (`http-tunnel` feature) | Proxy traversal with optional proxy auth and TLS |
-| `IpcTransport` | Unix domain socket + shared-memory ring (`ipc` feature) | Same-host peer credentials and `ShmBulkAccelerator` |
-| `AutoTransport` | Happy Eyeballs race across configured transports | Picks the first working path with fallback order |
+| QUIC over UDP | Multiplexed encrypted streams and datagrams with post-quantum hybrid mutual TLS 1.3 | Low-latency RPC and general peer links |
+| TCP with TLS | Priority-scheduled framed streams with post-quantum hybrid mutual TLS 1.3 | Firewalls or networks that block UDP |
+| HTTP/2 proxy tunnel | CONNECT tunnel with optional proxy authentication and TLS | Outbound links behind corporate HTTP proxies |
+| Local Unix sockets and shared memory | Same-host socket handshake with peer credential checks and a shared-memory ring buffer | High-throughput transfers between processes on one machine |
+| Automatic transport selection | Races configured transports and picks the first path that connects | Mixed networks that need reliable fallback |
 
 ## Feature Profiles
 
-| Feature | Enables | Notes |
-| --- | --- | --- |
-| `default` | `["fleet"]` | Fleet profile with HTTP/2 tunnel support |
-| `fleet` | `["http-tunnel"]` | Excludes `nexar-cluster`, `nexar-rdma`, and `nexar-nccl` |
-| `cluster` | `["fleet", "dep:nexar-cluster"]` | Adds discovery, topologies, collectives, recovery, and elastic scaling |
-| `ipc` | `["nexar-transport/ipc"]` | Adds Unix IPC transport and shared-memory bulk ring |
-| `http-tunnel` | `["nexar-transport/http-tunnel"]` | Adds HTTP/2 tunnel transport |
-| `full` | `["fleet", "cluster", "ipc", "http-tunnel"]` | Enables every facade feature, still pure Rust |
+| Feature | What it includes |
+| --- | --- |
+| `default` | Enables the fleet profile with HTTP/2 proxy tunnel support |
+| `fleet` | Sessions, RPC, verified streaming, relay, and HTTP/2 proxy tunnel (excludes cluster, RDMA, and GPU crates) |
+| `cluster` | Everything in fleet plus peer discovery, topologies, collectives, fault recovery, and elastic scaling |
+| `ipc` | Adds local Unix sockets and shared-memory bulk transfer |
+| `http-tunnel` | Adds HTTP/2 proxy tunnel support |
+| `full` | Enables fleet, cluster, local IPC, and HTTP/2 proxy tunnel, still 100% pure Rust |
 
-Install with:
+Add Nexar to your project:
 
 ```bash
 cargo add nexar
@@ -90,7 +96,9 @@ cargo add nexar --features full
 
 ## Quick Start
 
-### Fleet: `SessionHub`, `SessionClient`, RPC, and `VerifiedStream`
+### Fleet: hub, client, RPC, and verified streaming
+
+This snippet starts a local QUIC hub, connects a persistent client, registers an echo RPC handler, sends one request, and shuts down cleanly:
 
 ```rust
 use std::sync::Arc;
@@ -177,11 +185,15 @@ async fn run_fleet(server_tls: TlsConfig, client_tls: TlsConfig) -> nexar::core:
 }
 ```
 
-For a complete runnable version including server-streaming RPC and BLAKE3 `VerifiedSender`/`VerifiedReceiver`, run `cargo run -p nexar --example fleet_rpc_and_stream`.
+For a complete runnable version with server-streaming RPC and BLAKE3-verified streaming, run:
 
-### Cluster: `Communicator` and `all_reduce_slice`
+```bash
+cargo run -p nexar --example fleet_rpc_and_stream
+```
 
-Enable the `cluster` feature to form a peer mesh and run typed collectives without raw pointers:
+### Cluster: typed collectives across ranks
+
+Enable the `cluster` feature to form a peer mesh and run typed slice collectives without raw pointers:
 
 ```rust
 use nexar::cluster::{Communicator, ReduceOp};
@@ -194,32 +206,35 @@ async fn sum_across_ranks(comm: &Communicator) -> nexar::core::Result<Vec<f32>> 
 }
 ```
 
-For a complete runnable 4-rank loopback ring example with `BoundSeedServer`, `SeedDiscovery`, `all_reduce_slice` (`Sum` and `Avg`), `split`, and coordinated `shutdown`, run `cargo run -p nexar --features cluster --example cluster_allreduce`.
+For a runnable four-rank loopback ring with seed discovery, sum and average reductions, communicator splitting, and clean shutdown, run:
+
+```bash
+cargo run -p nexar --features cluster --example cluster_allreduce
+```
 
 ## Examples
 
-| Example | Features | Description |
+| Example | Features | What it shows |
 | --- | --- | --- |
-| [`fleet_rpc_and_stream`](nexar/examples/fleet_rpc_and_stream.rs) | default (`fleet`) | Loopback QUIC `SessionHub` + `SessionClient`, unary and server-streaming RPC, and BLAKE3 `VerifiedStream` |
-| [`cluster_allreduce`](nexar/examples/cluster_allreduce.rs) | `cluster` | 4-rank loopback QUIC ring with `SeedDiscovery`, `all_reduce_slice` (`Sum`/`Avg`), `split`, and `shutdown` |
+| [fleet_rpc_and_stream](nexar/examples/fleet_rpc_and_stream.rs) | default (`fleet`) | Loopback QUIC hub and client, unary and server-streaming RPC, and BLAKE3-verified file streaming |
+| [cluster_allreduce](nexar/examples/cluster_allreduce.rs) | `cluster` | Four-rank loopback QUIC ring with seed discovery, sum and average all-reduce, communicator splitting, and coordinated shutdown |
 
 ## Benchmarks
 
-Recorded loopback release-mode `--quick` measurements:
+Short loopback release-mode measurements on a single host:
 
-| Benchmark | Metric | Recorded Value |
+| Workload | What was measured | Result |
 | --- | --- | --- |
-| `transport_matrix` | QUIC 64 B RPC p50 | `50.6 µs` |
-| `transport_matrix` | IPC bulk throughput | `3.81 GiB/s` |
-| `fleet_slo` | Combined client + hub idle RSS | `59.4 KiB/session` |
-| `fleet_slo` | TCP+TLS P0-under-P4 p99 | `2.44 ms` |
-| `fleet_slo` | `VerifiedStream` (NONE) | `1.88 GiB/s` |
-| `fleet_slo` | `VerifiedStream` (LZ4) | `1.58 GiB/s` |
-| `cluster_collectives` | 4-rank QUIC ring collectives | Recorded via `--bench cluster_collectives` |
+| QUIC transport | Median latency for a 64-byte RPC | 50.6 µs |
+| Local IPC | Shared-memory bulk throughput | 3.81 GiB/s |
+| Fleet memory | Combined idle memory per connected session (client plus hub) | 59.4 KiB/session |
+| TCP with TLS | 99th-percentile high-priority control latency under bulk saturation | 2.44 ms |
+| Verified streaming | Uncompressed streaming throughput | 1.88 GiB/s |
+| Verified streaming | Streaming throughput with pure-Rust LZ4 compression | 1.58 GiB/s |
 
-Numbers reflect single-host loopback release builds with `--quick` and vary by CPU, kernel, and NIC.
+Results vary by CPU, kernel, and network hardware. The cluster collectives benchmark measures a four-rank loopback QUIC ring and can be run with the command below.
 
-## Commands
+## Common Commands
 
 Run tests:
 
@@ -230,13 +245,6 @@ cargo nextest run -p nexar --features full
 cargo test --doc --workspace
 ```
 
-Run examples:
-
-```bash
-cargo run -p nexar --example fleet_rpc_and_stream
-cargo run -p nexar --features cluster --example cluster_allreduce
-```
-
 Run benchmarks:
 
 ```bash
@@ -245,7 +253,7 @@ cargo bench -p nexar --bench fleet_slo -- --quick
 cargo bench -p nexar --features cluster --bench cluster_collectives -- --quick
 ```
 
-Run the pure-Rust dependency gate:
+Check that no C or C++ crypto or compression dependencies are pulled in:
 
 ```bash
 bash scripts/ci/check_purity.sh --include-facade
@@ -253,9 +261,9 @@ bash scripts/ci/check_purity.sh --include-facade
 
 ## Requirements
 
-- Rust `1.95` or later (edition `2024`).
-- No system C libraries are required for `nexar --features full`, `nexar-rdma`, or `nexar-nccl` default builds.
-- Optional GPU execution in `nexar-nccl` requires `--features nccl` plus CUDA and NCCL runtimes.
+- Rust 1.95 or later (edition 2024).
+- No system C libraries are required for `nexar --features full`, `nexar-rdma`, or default `nexar-nccl` builds.
+- Optional GPU execution in `nexar-nccl` requires the `nccl` feature along with CUDA and NCCL runtimes.
 
 ## License
 

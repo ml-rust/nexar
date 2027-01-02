@@ -1,34 +1,36 @@
 # Changelog
 
-## [0.4.0] - 2027-01-02
+## [Unreleased]
 
-Clean-slate layered architecture built on `cyphr 0.1.1` with pure-Rust post-quantum hybrid TLS 1.3 and QUIC. Zero C/C++ crypto or compression dependencies under `nexar --features full`.
+Nexar moves to a layered, pure-Rust architecture built on post-quantum hybrid TLS 1.3 and QUIC. Even with every feature enabled, Nexar uses no C or C++ cryptography or compression dependencies.
 
 ### Breaking
 
-- Replaced the single-crate `0.3.0` API with an 8-crate workspace (`nexar-core`, `nexar-transport`, `nexar-session`, `nexar-cluster`, `nexar-rdma`, `nexar-nccl`, `nexar`, `nexar-sim`).
-- Default feature profile on `nexar` is now `fleet` (excludes `nexar-cluster`, `nexar-rdma`, and `nexar-nccl`). Enable `cluster` or `full` for distributed collectives.
-- Replaced `ring`/`aws-lc-rs`-backed TLS with `cyphr 0.1.1` post-quantum hybrid mTLS 1.3 (`cyphr-tls`, `cyphr-quic`, `cyphr-pki`, `cyphr-identity`).
-- Raised edition to `2024` and MSRV to `1.95`.
-- Replaced `NexarClient` with `Session`/`SessionHub`/`SessionClient` for fleet workloads and `Communicator` (in `nexar-cluster`) for cluster collectives.
-- Removed C/C++ `libibverbs` and `bindgen` build dependencies from `nexar-rdma` and made NCCL optional behind the `nccl` feature in `nexar-nccl`.
+- The previous single-crate layout is now a workspace of eight focused crates covering core types, transports, sessions, distributed cluster collectives, optional RDMA discovery, optional GPU collectives, the main facade crate, and an in-memory simulation crate.
+- The default feature profile now focuses on fleet communication and excludes cluster collectives, RDMA, and GPU collectives. Enable the cluster or full feature to add distributed collectives.
+- TLS and QUIC now use pure-Rust post-quantum hybrid mutual TLS 1.3 instead of C-backed cryptography libraries.
+- The Rust edition is now 2024, and the minimum supported Rust version is 1.95.
+- Fleet workloads now use dedicated session, hub, and persistent client APIs. Distributed compute clusters now use the communicator API in the cluster crate.
+- The RDMA crate no longer requires C headers, native InfiniBand libraries, or binding generators to build.
+- NCCL support in the GPU collective crate is now optional and disabled by default.
 
 ### Added
 
-- **Pure-Rust transport layer (`nexar-transport`):** `QuicTransport`, `TcpTlsTransport`, `Http2TunnelTransport` (`http-tunnel`), `IpcTransport` with `ShmBulkAccelerator` (`ipc`), and `AutoTransport` Happy Eyeballs dialing.
-- **Session layer (`nexar-session`):** authenticated `Session`, storm-protected `SessionHub` with live `RevocationHub` eviction and graceful drain, and persistent `SessionClient` with jittered backoff, failover, and liveness probing.
-- **Four-mode async RPC (`nexar-session::rpc`):** unary, server-streaming, client-streaming, and bidirectional streaming with `RawBytesCodec`, `JsonCodec`, `PostcardCodec`, and `RkyvCodec`.
-- **Verified streaming (`nexar-session::stream`):** BLAKE3 Merkle-authenticated `VerifiedSender`/`VerifiedReceiver` with chunk bitmaps, resume requests, pacing, and pure-Rust LZ4/Zstd compression.
-- **Relay and caching (`nexar-session::relay`):** signed/E2EE `RelayRouter`, topic subscriptions, upstream failover, and `ArtifactCache`.
-- **Cluster collectives (`nexar-cluster`):** `BoundSeedServer`/`SeedDiscovery` with bootstrap authentication, `StaticDiscovery`, `FullMesh`/`Ring`/`Hypercube`/`KRegular` topologies, 11 collectives (including safe slice APIs), SIMD reductions, `TopK`/`RandomK` gradient compression, automatic fault recovery, and elastic join/leave.
-- **Pure-Rust accelerator boundaries:** `nexar-rdma` Linux `uverbs` discovery with `RdmaBulkAccelerator` and `establish_rdma_mesh`; `nexar-nccl` `HierarchicalComm` with `GpuCollectiveBackend`, `MockGpuBackend`, and optional `nccl` feature.
-- **Verification suites:** deterministic `nexar-sim` network, chaos/fuzz/soak tests, loopback release benchmarks (`transport_matrix`, `fleet_slo`, `cluster_collectives`), and `scripts/ci/check_purity.sh`.
-- **Examples:** `fleet_rpc_and_stream` (default `fleet`) and `cluster_allreduce` (`cluster`).
+- The transport layer provides QUIC over UDP, framed TCP with mutual TLS, an HTTP/2 proxy tunnel, local Unix sockets with shared-memory bulk transfer, and automatic transport racing with fallback.
+- The session layer adds authenticated sessions, a storm-protected hub with live certificate revocation and graceful shutdown draining, and a persistent client with jittered retries, failover, and liveness checks.
+- Four-mode asynchronous RPC supports unary, server-streaming, client-streaming, and bidirectional streaming calls with raw bytes, JSON, Postcard, and zero-copy serialization codecs.
+- Verified streaming authenticates chunks with a BLAKE3 Merkle tree, supports chunk bitmaps and resume requests, paces traffic, and offers pure-Rust LZ4 and Zstd compression.
+- Relay routing adds signed and end-to-end encrypted forwarding, topic subscriptions, upstream failover, and local artifact caching.
+- Distributed cluster support adds authenticated seed discovery, static discovery, full-mesh, ring, hypercube, and regular sparse topologies, eleven collective operations with safe slice APIs, SIMD reductions, top-k and random-k gradient compression, automatic fault recovery, and elastic join and leave.
+- The RDMA crate adds pure-Rust Linux InfiniBand device discovery, a typed bulk accelerator adapter, and cluster mesh setup over a communicator.
+- The GPU collective crate adds a hierarchical communicator backed by a pluggable GPU backend, a mock backend for CPU-only testing, and optional dynamic NCCL loading.
+- Testing and measurement now include a deterministic in-memory simulation network, fault-injection and long-running stability tests, release benchmarks for transports, fleet latency, and cluster collectives, and an automated check for pure-Rust dependencies.
+- Two runnable examples demonstrate fleet RPC with verified streaming and a four-rank cluster all-reduce ring.
 
 ### Changed
 
-- Repository URLs and release workflows now target `https://github.com/mata-my/nexar`.
-- Publish workflow deploys workspace crates in dependency order (`nexar-core`, `nexar-transport`, `nexar-session`, `nexar-cluster`, then `nexar`, `nexar-rdma`, and `nexar-nccl`).
+- Repository links and release automation now point to https://github.com/mata-my/nexar.
+- Release automation now publishes workspace crates in dependency order.
 
 ## [0.3.0] - 2026-12-27
 
