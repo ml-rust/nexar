@@ -1,41 +1,53 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0] - 2027-01-02
 
 Nexar moves to a layered, pure-Rust architecture built on post-quantum hybrid TLS 1.3 and QUIC. Even with every feature enabled, Nexar uses no C or C++ cryptography or compression dependencies.
 
 ### Breaking
 
 - The previous single-crate layout is now a workspace of eight focused crates covering core types, transports, sessions, distributed cluster collectives, optional RDMA discovery, optional GPU collectives, the main facade crate, and an in-memory simulation crate.
-- The default feature profile now focuses on fleet communication and excludes cluster collectives, RDMA, and GPU collectives. Enable the cluster or full feature to add distributed collectives.
+- The default feature profile now focuses on fleet communication and excludes cluster collectives, RDMA, GPU collectives, and optional codecs or compressors. Enable individual features or the full profile as needed.
 - TLS and QUIC now use pure-Rust post-quantum hybrid mutual TLS 1.3 instead of C-backed cryptography libraries.
 - The Rust edition is now 2024, and the minimum supported Rust version is 1.95.
 - Fleet workloads now use dedicated session, hub, and persistent client APIs. Distributed compute clusters now use the communicator API in the cluster crate.
 - The RDMA crate no longer requires C headers, native InfiniBand libraries, or binding generators to build.
 - NCCL support in the GPU collective crate is now optional and disabled by default.
+- Stream traits now require thread-safe sharing in addition to sending across tasks.
 
 ### Added
 
 - The transport layer provides QUIC over UDP, framed TCP with mutual TLS, an HTTP/2 proxy tunnel, local Unix sockets with shared-memory bulk transfer, and automatic transport racing with fallback.
-- The session layer adds authenticated sessions, a storm-protected hub with live certificate revocation and graceful shutdown draining, and a persistent client with jittered retries, failover, and liveness checks.
-- Four-mode asynchronous RPC supports unary, server-streaming, client-streaming, and bidirectional streaming calls with raw bytes, JSON, Postcard, and zero-copy serialization codecs.
-- Verified streaming authenticates chunks with a BLAKE3 Merkle tree, supports chunk bitmaps and resume requests, paces traffic, and offers pure-Rust LZ4 and Zstd compression.
-- Relay routing adds signed and end-to-end encrypted forwarding, topic subscriptions, upstream failover, and local artifact caching.
-- Distributed cluster support adds authenticated seed discovery, static discovery, full-mesh, ring, hypercube, and regular sparse topologies, eleven collective operations with safe slice APIs, SIMD reductions, top-k and random-k gradient compression, automatic fault recovery, and elastic join and leave.
+- The session layer adds authenticated sessions, a storm-protected hub with live certificate revocation, IPv6 prefix rate bucketing, and graceful shutdown draining, plus a persistent client with jittered retries, failover, and liveness checks.
+- Four-mode asynchronous RPC supports unary, server-streaming, client-streaming, and bidirectional streaming calls, default call option helpers, pre-open metadata bounds checks, and opt-in JSON, Postcard, and zero-copy serialization codecs.
+- Verified streaming authenticates chunks with a BLAKE3 Merkle tree, supports chunk bitmaps and resume requests, paces traffic, and offers opt-in pure-Rust LZ4 and Zstd compression.
+- Relay routing adds signed and end-to-end encrypted forwarding, topic subscriptions, upstream failover, local artifact caching, and direct compatibility with the unified session dispatcher.
+- Distributed cluster support adds authenticated seed discovery with per-IP connection throttling, static discovery, full-mesh, ring, hypercube, and regular sparse topologies, eleven collective operations with safe slice APIs, SIMD reductions, top-k and random-k gradient compression, automatic fault recovery, and elastic join and leave.
 - The RDMA crate adds pure-Rust Linux InfiniBand device discovery, a typed bulk accelerator adapter, and cluster mesh setup over a communicator.
 - The GPU collective crate adds a hierarchical communicator backed by a pluggable GPU backend, a mock backend for CPU-only testing, and optional dynamic NCCL loading.
-- Testing and measurement now include a deterministic in-memory simulation network, fault-injection and long-running stability tests, release benchmarks for transports, fleet latency, and cluster collectives, and an automated check for pure-Rust dependencies.
-- Unified session protocol dispatching uses bounded per-protocol queues so RPC, verified streaming, active liveness pings, and custom application protocols run concurrently over one session without competing for incoming streams.
+- Testing and measurement now include a deterministic in-memory simulation network, fault-injection and long-running stability tests, real-transport and simulated release benchmarks, and an automated check for pure-Rust dependencies.
+- Unified session protocol dispatching uses bounded per-protocol queues so RPC, verified streaming, relay envelopes, active liveness pings, and custom application protocols run concurrently over one session, unblocking idle consumers automatically on disconnect and allowing clean handler restarts.
 - Active ping-pong session liveness checks now run alongside passive transport checks.
-- Strict RPC completion now requires an explicit completion trailer, treats unexpected end of stream as an incomplete error, and propagates the remaining deadline budget after stream establishment.
+- Strict RPC completion now requires an explicit completion trailer, treats unexpected end of stream as an incomplete error, preserves server error messages for deadlines and cancellations, and propagates the remaining deadline budget after stream establishment.
 - Session registry cleanup checks session instances so delayed close watchers cannot remove a replacement session that reuses a session identifier.
-- Real-transport loopback benchmarks now measure QUIC and TCP with TLS idle memory, verified streaming, and mixed concurrent RPC plus streaming workloads alongside simulated benchmarks.
 - Two runnable examples demonstrate fleet RPC with verified streaming and a four-rank cluster all-reduce ring.
 
 ### Changed
 
+- Workspace crates now request only minimal Tokio runtime features instead of enabling the full feature set for downstream consumers.
 - Repository links and release automation now point to https://github.com/mata-my/nexar.
 - Release automation now publishes workspace crates in dependency order.
+
+### Fixed
+
+- Post-handshake QUIC TLS revocation alerts now report authentication errors instead of retryable peer disconnects.
+- Transport accept loops now back off on transient socket errors and avoid stalling handshake capacity when rejecting failing peers.
+- Multiplexed connections now cap inbound frame allocations and surface explicit backpressure when control queues fill.
+- Multi-class session polling now rotates fairly across traffic classes so sustained control traffic cannot starve lower classes, and terminal session errors preserve their underlying cause.
+- Cluster seed bootstrap authentication now binds advertised addresses, server names, and key algorithms; full-mesh forwarding rejects spoofed source ranks; and outbound forwarding separates control and data permits to prevent store-and-forward deadlocks.
+- Cluster neighbor acceptance now runs concurrently so a stalled peer cannot block other peers.
+- Relay failover now drops non-retryable encoding or size errors without cycling upstreams, and unicast deduplication commits only after forwarding succeeds.
+- GPU collectives now isolate per-call reduce-scatter tags, synchronize barrier calls across all ranks, and destroy clean NCCL handles rather than aborting them.
 
 ## [0.3.0] - 2026-12-27
 
