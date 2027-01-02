@@ -29,6 +29,7 @@ indexing_slicing = "deny"
 
 [workspace.dependencies]
 nexar = { version = "0.4", path = "nexar" }
+nexar-core = { version = "0.4", path = "nexar-core" }
 bytes = "1"
 cyphr-core = { version = "0.1", default-features = false }
 cyphr-identity = { version = "0.1", default-features = false }
