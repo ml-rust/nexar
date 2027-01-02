@@ -29,7 +29,7 @@ pub const MAX_GLOBAL_STREAM_READS: usize = 256;
 /// Maximum number of queued unread data messages inside one rank's inbox.
 pub const MAX_INBOX_MESSAGES: usize = 65_536;
 
-/// Dedicated bounded quota for unread control messages (`Split`, `ShutdownAck`, `ShutdownDone`).
+/// Dedicated bounded quota for unread control messages (`Split`, `ShutdownAck`, `ShutdownDone`, `Heartbeat`, `Recovery`, `Elastic`).
 pub const MAX_CONTROL_MESSAGES: usize = 8_192;
 
 const MAX_WAIT_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -74,7 +74,7 @@ impl InboxState {
         if self.is_comm_closed(key.comm_id) {
             return Err(NexarError::Closed);
         }
-        if key.kind == MsgKind::Data {
+        if key.kind.uses_data_quota() {
             let next_bytes = self.total_data_bytes.saturating_add(payload.len());
             if next_bytes > max_inbox_bytes || self.total_data_messages >= MAX_INBOX_MESSAGES {
                 return Err(NexarError::Backpressure {
@@ -98,7 +98,7 @@ impl InboxState {
     fn pop_front(&mut self, key: &InboxKey) -> Option<Bytes> {
         let queue = self.queues.get_mut(key)?;
         let item = queue.pop_front()?;
-        if key.kind == MsgKind::Data {
+        if key.kind.uses_data_quota() {
             self.total_data_bytes = self.total_data_bytes.saturating_sub(item.len());
             self.total_data_messages = self.total_data_messages.saturating_sub(1);
         } else {
@@ -117,7 +117,7 @@ impl InboxState {
         let mut removed_ctrl_msgs = 0usize;
         self.queues.retain(|key, queue| {
             if key.comm_id == comm_id {
-                if key.kind == MsgKind::Data {
+                if key.kind.uses_data_quota() {
                     for item in queue.iter() {
                         removed_data_bytes = removed_data_bytes.saturating_add(item.len());
                     }
@@ -160,6 +160,7 @@ pub(crate) struct OutboundFrame {
 /// Shared root state backing a root communicator and all communicators derived by `split`.
 pub(crate) struct CommRoot {
     pub(crate) cluster_id: String,
+    pub(crate) epoch: u64,
     pub(crate) world_size: u32,
     pub(crate) local_rank: Rank,
     pub(crate) topology: TopologyStrategy,
@@ -185,6 +186,7 @@ impl CommRoot {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         cluster_id: String,
+        epoch: u64,
         world_size: u32,
         local_rank: Rank,
         topology: TopologyStrategy,
@@ -206,6 +208,7 @@ impl CommRoot {
         let (stop_tx, stop_rx) = watch::channel(false);
         Ok(Arc::new(Self {
             cluster_id,
+            epoch,
             world_size,
             local_rank,
             topology,
@@ -243,6 +246,16 @@ impl CommRoot {
 
     pub(crate) fn is_any_neighbor_closed(&self) -> bool {
         !self.lock_inbox().closed_neighbors.is_empty()
+    }
+
+    pub(crate) fn closed_neighbors(&self) -> Vec<Rank> {
+        self.lock_inbox().closed_neighbors.iter().copied().collect()
+    }
+
+    pub(crate) fn close_local_now(&self) {
+        self.mark_shutdown();
+        self.abort_forwarders();
+        self.close_all_sessions();
     }
 
     pub(crate) fn deliver_local(&self, key: InboxKey, payload: Bytes) -> Result<()> {
@@ -316,10 +329,23 @@ impl CommRoot {
                 if kind == MsgKind::ShutdownDone && !inbox.closed_neighbors.is_empty() {
                     return Err(NexarError::Closed);
                 }
+                if matches!(kind, MsgKind::Collective | MsgKind::Elastic)
+                    && !inbox.closed_neighbors.is_empty()
+                {
+                    return Err(NexarError::PeerDisconnected {
+                        reason: "neighbor session closed during collective or elastic barrier"
+                            .into(),
+                    });
+                }
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let stage = if kind == MsgKind::Collective {
+                    "cluster_collective_recv"
+                } else {
+                    "cluster_control_recv"
+                };
                 return Err(NexarError::Timeout {
-                    stage: "cluster_control_recv",
+                    stage,
                     timeout_ms: u64::try_from(capped.as_millis()).unwrap_or(u64::MAX),
                 });
             }

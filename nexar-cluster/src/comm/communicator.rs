@@ -16,7 +16,7 @@ use crate::comm::coord::{run_shutdown, run_split};
 use crate::comm::formation::{FormationArgs, establish_neighbor_sessions};
 use crate::comm::forward::{CommRoot, OutboundFrame};
 use crate::comm::wire::MsgKind;
-use crate::discovery::ClusterMembership;
+use crate::discovery::{ClusterMembership, PeerDescriptor};
 use crate::rank::Rank;
 use crate::topology::TopologyStrategy;
 
@@ -30,6 +30,8 @@ pub struct Communicator {
     local_root_rank: Rank,
     split_epoch: Arc<AtomicU64>,
     split_lock: Arc<AsyncMutex<()>>,
+    collective_seq: Arc<AtomicU64>,
+    collective_lock: Arc<AsyncMutex<()>>,
     closed: Arc<AtomicBool>,
     shutdown_result: Arc<AsyncMutex<Option<std::result::Result<(), String>>>>,
 }
@@ -46,7 +48,7 @@ impl Communicator {
         membership: ClusterMembership,
         config: ClusterConfig,
     ) -> Result<Self> {
-        Self::form_inner(transport, None, membership, config).await
+        Self::form_inner(transport, None, membership, config, 0).await
     }
 
     /// Forms a root [`Communicator`] reusing an already-bound listening `endpoint`.
@@ -60,7 +62,21 @@ impl Communicator {
         membership: ClusterMembership,
         config: ClusterConfig,
     ) -> Result<Self> {
-        Self::form_inner(transport, Some(endpoint), membership, config).await
+        Self::form_inner(transport, Some(endpoint), membership, config, 0).await
+    }
+
+    /// Forms a root [`Communicator`] initialized at a specific membership `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns config, identity mismatch, timeout, or transport errors.
+    pub async fn form_with_epoch(
+        transport: Arc<dyn Transport>,
+        membership: ClusterMembership,
+        config: ClusterConfig,
+        epoch: u64,
+    ) -> Result<Self> {
+        Self::form_inner(transport, None, membership, config, epoch).await
     }
 
     async fn form_inner(
@@ -68,6 +84,7 @@ impl Communicator {
         existing_endpoint: Option<Box<dyn Endpoint>>,
         membership: ClusterMembership,
         config: ClusterConfig,
+        epoch: u64,
     ) -> Result<Self> {
         config.validate()?;
         config.topology.validate(membership.world_size)?;
@@ -77,11 +94,13 @@ impl Communicator {
             existing_endpoint,
             membership: &membership,
             config: &config,
+            epoch,
         })
         .await?;
 
         let root = CommRoot::new(
             membership.cluster_id,
+            epoch,
             membership.world_size,
             membership.local_rank,
             config.topology,
@@ -104,6 +123,8 @@ impl Communicator {
             members,
             split_epoch: Arc::new(AtomicU64::new(0)),
             split_lock: Arc::new(AsyncMutex::new(())),
+            collective_seq: Arc::new(AtomicU64::new(0)),
+            collective_lock: Arc::new(AsyncMutex::new(())),
             closed: Arc::new(AtomicBool::new(false)),
             shutdown_result: Arc::new(AsyncMutex::new(None)),
         })
@@ -131,6 +152,55 @@ impl Communicator {
     #[must_use]
     pub fn cluster_id(&self) -> &str {
         &self.root.cluster_id
+    }
+
+    /// Returns the membership epoch of the underlying root communicator.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.root.epoch
+    }
+
+    /// Returns a snapshot of member descriptors ordered by this communicator's local [`Rank`].
+    #[must_use]
+    pub fn membership_snapshot(&self) -> Vec<PeerDescriptor> {
+        self.members
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, root_rank)| {
+                let idx = root_rank.as_usize().ok()?;
+                let mut desc = self.root.peers.get(idx)?.clone();
+                desc.rank = Rank(u32::try_from(pos).ok()?);
+                Some(desc)
+            })
+            .collect()
+    }
+
+    /// Returns local communicator ranks whose direct neighbor sessions have closed.
+    #[must_use]
+    pub fn closed_neighbors(&self) -> Vec<Rank> {
+        let closed_root = self.root.closed_neighbors();
+        self.members
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, root_rank)| {
+                if closed_root.contains(root_rank) {
+                    u32::try_from(pos).ok().map(Rank)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Immediately closes local forwarders, sessions, and listening endpoint without waiting
+    /// for dead peers. Use before rebinding during recovery or elastic membership transitions.
+    pub fn close_local_now(&self) {
+        self.closed.store(true, Ordering::Release);
+        if self.is_root_comm {
+            self.root.close_local_now();
+        } else {
+            self.root.close_sub_comm(self.comm_id);
+        }
     }
 
     /// Returns the [`PeerId`] bound to `rank` inside this communicator, if present.
@@ -298,6 +368,8 @@ impl Communicator {
             local_root_rank: self.local_root_rank,
             split_epoch: Arc::new(AtomicU64::new(0)),
             split_lock: Arc::new(AsyncMutex::new(())),
+            collective_seq: Arc::new(AtomicU64::new(0)),
+            collective_lock: Arc::new(AsyncMutex::new(())),
             closed: Arc::new(AtomicBool::new(false)),
             shutdown_result: Arc::new(AsyncMutex::new(None)),
         }))
@@ -337,7 +409,7 @@ impl Communicator {
         res
     }
 
-    fn resolve_root_rank(&self, comm_rank: Rank) -> Result<Rank> {
+    pub(crate) fn resolve_root_rank(&self, comm_rank: Rank) -> Result<Rank> {
         let idx = comm_rank.as_usize()?;
         self.members.get(idx).copied().ok_or_else(|| {
             NexarError::InvalidConfig(format!(
@@ -345,5 +417,29 @@ impl Communicator {
                 self.members.len()
             ))
         })
+    }
+
+    pub(crate) fn root_arc(&self) -> &Arc<CommRoot> {
+        &self.root
+    }
+
+    pub(crate) fn comm_members(&self) -> &[Rank] {
+        &self.members
+    }
+
+    pub(crate) fn collective_lock(&self) -> &AsyncMutex<()> {
+        &self.collective_lock
+    }
+
+    pub(crate) fn next_collective_seq(&self) -> u64 {
+        self.collective_seq.fetch_add(1, Ordering::AcqRel)
+    }
+
+    pub(crate) fn is_root_comm(&self) -> bool {
+        self.is_root_comm
+    }
+
+    pub(crate) fn io_timeout(&self) -> std::time::Duration {
+        self.root.io_timeout
     }
 }

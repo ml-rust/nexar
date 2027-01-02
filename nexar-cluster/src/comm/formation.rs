@@ -58,6 +58,7 @@ pub(crate) struct FormationArgs<'a> {
     pub(crate) existing_endpoint: Option<Box<dyn Endpoint>>,
     pub(crate) membership: &'a ClusterMembership,
     pub(crate) config: &'a ClusterConfig,
+    pub(crate) epoch: u64,
 }
 
 pub(crate) async fn establish_neighbor_sessions(
@@ -68,6 +69,7 @@ pub(crate) async fn establish_neighbor_sessions(
         existing_endpoint,
         membership,
         config,
+        epoch,
     } = args;
 
     let local_rank = membership.local_rank;
@@ -115,6 +117,7 @@ pub(crate) async fn establish_neighbor_sessions(
         deadline,
         config,
         config.transport_profile,
+        epoch,
     );
     let accept_fut = accept_all_neighbors(
         Arc::clone(&ep_slot),
@@ -151,6 +154,7 @@ pub(crate) async fn establish_neighbor_sessions(
     Ok((merged, kept_endpoint))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dial_all_neighbors(
     transport: Arc<dyn Transport>,
     membership: &ClusterMembership,
@@ -159,6 +163,7 @@ async fn dial_all_neighbors(
     deadline: Instant,
     config: &ClusterConfig,
     transport_profile: TransportProfile,
+    epoch: u64,
 ) -> Result<BTreeMap<Rank, Arc<Session>>> {
     let mut set = JoinSet::new();
     let local_rank = membership.local_rank;
@@ -175,8 +180,9 @@ async fn dial_all_neighbors(
         let tx = Arc::clone(&transport);
         let cid = cluster_id.clone();
         set.spawn(async move {
-            let conn = loop {
-                let attempt = tokio::time::timeout_at(
+            let sid = derive_session_id(&cid, epoch, local_rank, target_rank);
+            let session = loop {
+                let conn = tokio::time::timeout_at(
                     deadline,
                     tx.dial(peer.addr.clone(), transport_profile),
                 )
@@ -185,37 +191,49 @@ async fn dial_all_neighbors(
                     stage: "cluster_dial_neighbor",
                     timeout_ms,
                 })?;
-                match attempt {
-                    Ok(conn) => break conn,
-                    Err(err) if err.is_retryable() => {
+                let conn = match conn {
+                    Ok(conn) => conn,
+                    Err(err) if err.is_retryable() || err.is_peer_closed() => {
                         let retry_at = Instant::now().checked_add(DIAL_RETRY_DELAY);
                         if retry_at.is_some_and(|at| at < deadline) {
                             tokio::time::sleep(DIAL_RETRY_DELAY).await;
-                        } else {
-                            return Err(err);
+                            continue;
                         }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
+                let observed = conn.peer_claims().peer_id;
+                if observed != peer.peer_id {
+                    conn.close(1, "peer identity mismatch");
+                    return Err(NexarError::IdentityMismatch(format!(
+                        "expected rank {target_rank} peer_id {}, got {observed}",
+                        peer.peer_id
+                    )));
+                }
+                let sess_res = tokio::time::timeout_at(
+                    deadline,
+                    Session::dial_single(Arc::clone(&conn), sid, &caps, session_config),
+                )
+                .await
+                .map_err(|_| NexarError::Timeout {
+                    stage: "cluster_session_dial",
+                    timeout_ms,
+                })?;
+                match sess_res {
+                    Ok(session) => break session,
+                    Err(err) if err.is_retryable() || err.is_peer_closed() => {
+                        conn.close(1, "retrying cluster session dial");
+                        let retry_at = Instant::now().checked_add(DIAL_RETRY_DELAY);
+                        if retry_at.is_some_and(|at| at < deadline) {
+                            tokio::time::sleep(DIAL_RETRY_DELAY).await;
+                            continue;
+                        }
+                        return Err(err);
                     }
                     Err(err) => return Err(err),
                 }
             };
-            let observed = conn.peer_claims().peer_id;
-            if observed != peer.peer_id {
-                conn.close(1, "peer identity mismatch");
-                return Err(NexarError::IdentityMismatch(format!(
-                    "expected rank {target_rank} peer_id {}, got {observed}",
-                    peer.peer_id
-                )));
-            }
-            let sid = derive_session_id(&cid, local_rank, target_rank);
-            let session = tokio::time::timeout_at(
-                deadline,
-                Session::dial_single(conn, sid, &caps, session_config),
-            )
-            .await
-            .map_err(|_| NexarError::Timeout {
-                stage: "cluster_session_dial",
-                timeout_ms,
-            })??;
             Ok::<(Rank, Arc<Session>), NexarError>((target_rank, session))
         });
     }
@@ -311,11 +329,12 @@ fn safe_deadline(timeout: Duration) -> Instant {
         .unwrap_or_else(|| Instant::now() + MAX_HANDSHAKE_DURATION)
 }
 
-fn derive_session_id(cluster_id: &str, a: Rank, b: Rank) -> SessionId {
+fn derive_session_id(cluster_id: &str, epoch: u64, a: Rank, b: Rank) -> SessionId {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    let mut buf = Vec::with_capacity(cluster_id.len() + 24);
+    let mut buf = Vec::with_capacity(cluster_id.len() + 32);
     buf.extend_from_slice(b"nexar-cluster-sid-v1\0");
     buf.extend_from_slice(cluster_id.as_bytes());
+    buf.extend_from_slice(&epoch.to_le_bytes());
     buf.extend_from_slice(&lo.get().to_le_bytes());
     buf.extend_from_slice(&hi.get().to_le_bytes());
     let digest = sha256(&buf);

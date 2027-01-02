@@ -30,6 +30,14 @@ pub enum MsgKind {
     ShutdownAck = 3,
     /// Phase-2 coordinated shutdown completion broadcast from communicator root.
     ShutdownDone = 4,
+    /// Collective data message accounted under the data inbox quota.
+    Collective = 5,
+    /// Heartbeat ping/pong control message.
+    Heartbeat = 6,
+    /// Fault recovery control message.
+    Recovery = 7,
+    /// Elastic membership barrier control message.
+    Elastic = 8,
 }
 
 impl MsgKind {
@@ -41,20 +49,45 @@ impl MsgKind {
             2 => Some(Self::Split),
             3 => Some(Self::ShutdownAck),
             4 => Some(Self::ShutdownDone),
+            5 => Some(Self::Collective),
+            6 => Some(Self::Heartbeat),
+            7 => Some(Self::Recovery),
+            8 => Some(Self::Elastic),
             _ => None,
         }
+    }
+
+    /// Returns `true` when frames of this kind share the data byte/message inbox quota.
+    #[must_use]
+    pub const fn uses_data_quota(self) -> bool {
+        matches!(self, Self::Data | Self::Collective)
     }
 
     /// Returns the default [`TrafficClass`] and [`Priority`] for forwarding this kind.
     #[must_use]
     pub const fn transport_class_and_priority(self) -> (TrafficClass, Priority) {
         match self {
-            Self::Data => (TrafficClass::Data, Priority::NORMAL),
-            Self::Split | Self::ShutdownAck | Self::ShutdownDone => {
-                (TrafficClass::Control, Priority::CONTROL)
-            }
+            Self::Data | Self::Collective => (TrafficClass::Data, Priority::NORMAL),
+            Self::Split
+            | Self::ShutdownAck
+            | Self::ShutdownDone
+            | Self::Heartbeat
+            | Self::Recovery
+            | Self::Elastic => (TrafficClass::Control, Priority::CONTROL),
         }
     }
+}
+
+/// Bit width reserved for the per-collective step field inside packed wire tags.
+pub const COLLECTIVE_STEP_BITS: u32 = 20;
+
+/// Maximum per-collective step index encodable by [`pack_collective_tag`].
+pub const COLLECTIVE_STEP_MASK: u64 = (1u64 << COLLECTIVE_STEP_BITS) - 1;
+
+/// Packs a collective sequence number and step index into a single 64-bit wire tag.
+#[must_use]
+pub const fn pack_collective_tag(seq: u64, step: u32) -> u64 {
+    (seq << COLLECTIVE_STEP_BITS) | ((step as u64) & COLLECTIVE_STEP_MASK)
 }
 
 /// Fixed 41-byte framing header prepended to every cluster overlay message.
@@ -402,5 +435,28 @@ mod tests {
             Err(NexarError::DecodeFailed(_))
         ));
         assert!(decode_split_payload(&encoded[..5]).is_err());
+    }
+
+    #[test]
+    fn extended_msg_kinds_and_collective_tag_packing() {
+        for (raw, kind) in [
+            (1, MsgKind::Data),
+            (2, MsgKind::Split),
+            (3, MsgKind::ShutdownAck),
+            (4, MsgKind::ShutdownDone),
+            (5, MsgKind::Collective),
+            (6, MsgKind::Heartbeat),
+            (7, MsgKind::Recovery),
+            (8, MsgKind::Elastic),
+        ] {
+            assert_eq!(MsgKind::try_from_u8(raw), Some(kind));
+        }
+        assert!(MsgKind::Data.uses_data_quota());
+        assert!(MsgKind::Collective.uses_data_quota());
+        assert!(!MsgKind::Heartbeat.uses_data_quota());
+        assert!(!MsgKind::Recovery.uses_data_quota());
+        assert!(!MsgKind::Elastic.uses_data_quota());
+        assert_eq!(pack_collective_tag(3, 7) >> COLLECTIVE_STEP_BITS, 3);
+        assert_eq!(pack_collective_tag(3, 7) & COLLECTIVE_STEP_MASK, 7);
     }
 }

@@ -3,13 +3,13 @@
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
-use nexar_core::NexarError;
+use nexar_core::{NexarError, Priority, TrafficClass};
 use nexar_session::Session;
 use tokio::sync::{Semaphore, watch};
 use tracing::warn;
 
-use crate::comm::forward::{CommRoot, InboxKey, MAX_CONCURRENT_STREAM_READS};
-use crate::comm::wire::{ClusterFrameHeader, read_cluster_frame, write_cluster_frame};
+use crate::comm::forward::{CommRoot, InboxKey, MAX_CONCURRENT_STREAM_READS, OutboundFrame};
+use crate::comm::wire::{ClusterFrameHeader, MsgKind, read_cluster_frame, write_cluster_frame};
 use crate::rank::Rank;
 
 pub(crate) async fn run_neighbor_forwarder(
@@ -108,6 +108,22 @@ async fn handle_inbound_frame(
         return;
     }
     if header.dst_rank == root.local_rank.get() {
+        if header.msg_kind == MsgKind::Heartbeat && payload.as_ref() == b"PING" {
+            if !root.is_shutdown() {
+                let _ = root
+                    .send_frame(OutboundFrame {
+                        comm_id: header.comm_id,
+                        msg_kind: MsgKind::Heartbeat,
+                        dst_rank: Rank(header.src_rank),
+                        tag: header.tag,
+                        payload: Bytes::from_static(b"PONG"),
+                        class: TrafficClass::Control,
+                        priority: Priority::CONTROL,
+                    })
+                    .await;
+            }
+            return;
+        }
         let key = InboxKey {
             comm_id: header.comm_id,
             kind: header.msg_kind,
