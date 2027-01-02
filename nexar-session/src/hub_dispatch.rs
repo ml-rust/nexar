@@ -214,14 +214,14 @@ async fn handle_primary(
 
     let sid = session.session_id();
     if shared.is_revoked(session.peer_claims()) {
-        if let Some(removed) = shared.registry.remove(sid) {
+        if let Some(removed) = shared.registry.remove_if_same(sid, &session) {
             shared.evict_sessions(vec![removed]);
         }
         shared.metrics.record_handshake(false);
         return;
     }
     if shared.is_draining() {
-        if let Some(removed) = shared.registry.remove(sid) {
+        if let Some(removed) = shared.registry.remove_if_same(sid, &session) {
             shared.metrics.add_active_sessions(-1);
             removed.close(DRAIN_CLOSE_CODE, "hub draining");
             shared.drain_notify.notify_waiters();
@@ -344,7 +344,7 @@ fn spawn_session_close_watcher(shared_weak: Weak<HubShared>, session: Arc<Sessio
         let Some(shared) = shared_weak.upgrade() else {
             return;
         };
-        if shared.registry.remove(sid).is_some() {
+        if shared.registry.remove_if_same(sid, &session).is_some() {
             shared.metrics.add_active_sessions(-1);
             shared.drain_notify.notify_waiters();
             shared.emit(HubEvent::SessionClosed {

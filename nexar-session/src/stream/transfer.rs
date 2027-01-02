@@ -4,8 +4,10 @@ use std::future::Future;
 use std::time::Duration;
 
 use nexar_core::{BiStream, NexarError, Priority, Result, SendStream, TrafficClass};
+use tokio::sync::mpsc;
 
-use crate::session::Session;
+use crate::dispatch::{ProtocolId, SessionDispatcher};
+use crate::session::{IncomingBi, Session};
 use crate::stream::compress::{CompressionAlg, compress_chunk, negotiate_compression};
 use crate::stream::io::ChunkSource;
 use crate::stream::merkle::{ContentRoot, MerkleTree, VERIFIED_CHUNK_BYTES, expected_chunk_len};
@@ -117,6 +119,21 @@ pub struct TransferReport {
 pub struct VerifiedSender;
 
 impl VerifiedSender {
+    /// Registers [`ProtocolId::VERIFIED_STREAM`] on `dispatcher` and returns its bounded queue.
+    ///
+    /// Callers spawn concurrent [`Self::serve_transfer`] tasks for each accepted stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NexarError::InvalidConfig`] if `queue_cap == 0` or the protocol is already
+    /// registered.
+    pub fn serve_on_dispatcher(
+        dispatcher: &SessionDispatcher,
+        queue_cap: usize,
+    ) -> Result<mpsc::Receiver<IncomingBi>> {
+        dispatcher.register_bi(ProtocolId::VERIFIED_STREAM, queue_cap)
+    }
+
     /// Accepts the next incoming bidirectional stream on `session` and serves `tree`.
     ///
     /// # Errors

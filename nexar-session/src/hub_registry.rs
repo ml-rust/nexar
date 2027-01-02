@@ -119,6 +119,25 @@ impl SessionRegistry {
         remove_locked(&mut state, session_id)
     }
 
+    /// Removes and returns the session with `session_id` only if it is the same [`Arc`] as
+    /// `expected`.
+    #[must_use]
+    pub fn remove_if_same(
+        &self,
+        session_id: SessionId,
+        expected: &Arc<Session>,
+    ) -> Option<Arc<Session>> {
+        let mut state = self.lock_state();
+        let matches = state
+            .by_session_id
+            .get(&session_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, expected));
+        if !matches {
+            return None;
+        }
+        remove_locked(&mut state, session_id)
+    }
+
     /// Removes and returns all sessions registered under `peer_id`.
     #[must_use]
     pub fn remove_peer(&self, peer_id: &PeerId) -> Vec<Arc<Session>> {
@@ -135,16 +154,21 @@ impl SessionRegistry {
         removed
     }
 
-    /// Atomically removes and returns all sessions whose IDs appear in `ids`.
+    /// Atomically removes and returns only those target sessions that still match by [`Arc`]
+    /// identity under a single registry lock.
     #[must_use]
-    pub fn remove_ids(&self, ids: &[SessionId]) -> Vec<Arc<Session>> {
-        if ids.is_empty() {
+    pub fn remove_if_same_batch(&self, targets: &[(SessionId, Arc<Session>)]) -> Vec<Arc<Session>> {
+        if targets.is_empty() {
             return Vec::new();
         }
         let mut state = self.lock_state();
-        let mut removed = Vec::with_capacity(ids.len());
-        for &sid in ids {
-            if let Some(session) = remove_locked(&mut state, sid) {
+        let mut removed = Vec::with_capacity(targets.len());
+        for (sid, expected) in targets {
+            let matches = state
+                .by_session_id
+                .get(sid)
+                .is_some_and(|cur| Arc::ptr_eq(cur, expected));
+            if matches && let Some(session) = remove_locked(&mut state, *sid) {
                 removed.push(session);
             }
         }
@@ -369,5 +393,55 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(reg.session_count(), 0);
         assert_eq!(reg.peer_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn remove_if_same_ignores_evicted_session_with_reused_id() {
+        let net = SimNetwork::new(19);
+        let reg = SessionRegistry::new();
+        let sid = SessionId(99);
+        let s1 = make_session(&net, "old", 99, 3).await;
+        let s2 = make_session(&net, "new", 99, 3).await;
+
+        reg.insert_primary(Arc::clone(&s1), 4, 2, PerPeerLimitPolicy::RejectNew)
+            .unwrap();
+        assert!(reg.remove(sid).is_some());
+        reg.insert_primary(Arc::clone(&s2), 4, 2, PerPeerLimitPolicy::RejectNew)
+            .unwrap();
+
+        assert!(reg.remove_if_same(sid, &s1).is_none());
+        let active = reg.get_session(sid).unwrap();
+        assert!(Arc::ptr_eq(&active, &s2));
+        assert_eq!(reg.session_count(), 1);
+
+        let removed = reg.remove_if_same(sid, &s2).unwrap();
+        assert!(Arc::ptr_eq(&removed, &s2));
+        assert_eq!(reg.session_count(), 0);
+        assert_eq!(reg.peer_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn remove_if_same_batch_skips_stale_entries() {
+        let net = SimNetwork::new(23);
+        let reg = SessionRegistry::new();
+        let s1 = make_session(&net, "old", 77, 4).await;
+        let s2 = make_session(&net, "new", 77, 4).await;
+        let s3 = make_session(&net, "other", 78, 5).await;
+        reg.insert_primary(Arc::clone(&s1), 4, 2, PerPeerLimitPolicy::RejectNew)
+            .unwrap();
+        assert!(reg.remove(SessionId(77)).is_some());
+        reg.insert_primary(Arc::clone(&s2), 4, 2, PerPeerLimitPolicy::RejectNew)
+            .unwrap();
+        reg.insert_primary(Arc::clone(&s3), 4, 2, PerPeerLimitPolicy::RejectNew)
+            .unwrap();
+
+        let removed = reg.remove_if_same_batch(&[
+            (SessionId(77), Arc::clone(&s1)),
+            (SessionId(78), Arc::clone(&s3)),
+        ]);
+        assert_eq!(removed.len(), 1);
+        assert!(Arc::ptr_eq(&removed[0], &s3));
+        assert!(Arc::ptr_eq(&reg.get_session(SessionId(77)).unwrap(), &s2));
+        assert_eq!(reg.session_count(), 1);
     }
 }

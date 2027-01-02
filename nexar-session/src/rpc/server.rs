@@ -7,15 +7,20 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use nexar_core::{BoxFuture, PeerClaims, SessionId, TrafficClass};
-use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::time::Instant;
 
+#[path = "server_handle.rs"]
+mod handle;
+
+pub use handle::RpcSessionHandle;
+
+use crate::dispatch::{ProtocolId, SessionDispatcher};
 use crate::rpc::error::{RpcError, RpcStatusError};
-use crate::rpc::server_exec::{dispatch_call, reject_resource_exhausted};
+use crate::rpc::server_exec::spawn_incoming_call;
 use crate::rpc::stream::{CancelToken, RpcRecvStream, RpcServerWriter};
-use crate::rpc::wire::{DEFAULT_MAX_MESSAGE_BYTES, RPC_CANCEL_CODE, RpcMode};
-use crate::session::Session;
+use crate::rpc::wire::{DEFAULT_MAX_MESSAGE_BYTES, RpcMode};
+use crate::session::{IncomingBi, Session};
 
 /// Default maximum concurrent in-flight RPC calls per session.
 pub const DEFAULT_MAX_CONCURRENT_RPCS: usize = 256;
@@ -342,44 +347,6 @@ impl RpcRouter {
     }
 }
 
-/// Handle controlling a running [`RpcServer`] accept loop on one [`Session`].
-///
-/// Dropping this handle cancels active calls and aborts the accept task.
-pub struct RpcSessionHandle {
-    shutdown: CancelToken,
-    accept_task: Option<JoinHandle<()>>,
-    rpc_sem: Arc<Semaphore>,
-    reject_sem: Arc<Semaphore>,
-    max_concurrent_rpcs: u32,
-    max_reject_tasks: u32,
-}
-
-impl RpcSessionHandle {
-    /// Signals the accept loop and active handlers to stop.
-    pub fn shutdown(&self) {
-        self.shutdown.cancel();
-    }
-
-    /// Waits for the accept loop and all spawned RPC and reject tasks to exit.
-    pub async fn wait(mut self) {
-        if let Some(task) = self.accept_task.take() {
-            let _ = task.await;
-        }
-        // Drain every semaphore permit so all in-flight dispatch and reject tasks have completed.
-        let _ = self.rpc_sem.acquire_many(self.max_concurrent_rpcs).await;
-        let _ = self.reject_sem.acquire_many(self.max_reject_tasks).await;
-    }
-}
-
-impl Drop for RpcSessionHandle {
-    fn drop(&mut self) {
-        self.shutdown.cancel();
-        if let Some(task) = self.accept_task.take() {
-            task.abort();
-        }
-    }
-}
-
 /// Concurrency-capped RPC server dispatching calls from [`Session::accept_bi`].
 #[derive(Clone)]
 pub struct RpcServer {
@@ -404,57 +371,91 @@ impl RpcServer {
     /// Starts accepting and dispatching RPC calls on `session`.
     #[must_use]
     pub fn serve_session(&self, session: Arc<Session>) -> RpcSessionHandle {
-        let router = Arc::clone(&self.router);
-        let config = self.config;
-        let shutdown = CancelToken::new();
-        let loop_shutdown = shutdown.clone();
-        let rpc_sem = Arc::new(Semaphore::new(config.max_concurrent_rpcs));
-        let reject_sem = Arc::new(Semaphore::new(config.max_reject_tasks));
-        let task_rpc_sem = Arc::clone(&rpc_sem);
-        let task_reject_sem = Arc::clone(&reject_sem);
-        let max_concurrent_rpcs = u32::try_from(config.max_concurrent_rpcs).unwrap_or(u32::MAX);
-        let max_reject_tasks = u32::try_from(config.max_reject_tasks).unwrap_or(u32::MAX);
-
-        let accept_task = tokio::spawn(async move {
+        let (handle, loop_sd, rpc_sem, reject_sem) = self.new_handle();
+        let (router, config) = (Arc::clone(&self.router), self.config);
+        let task = tokio::spawn(async move {
             loop {
                 let incoming = tokio::select! {
                     biased;
-                    _ = loop_shutdown.cancelled() => break,
-                    res = session.accept_bi() => match res {
-                        Ok(inc) => inc,
-                        Err(_) => break,
-                    },
+                    _ = loop_sd.cancelled() => break,
+                    res = session.accept_bi() => match res { Ok(inc) => inc, Err(_) => break },
                 };
-
-                if let Ok(permit) = Arc::clone(&task_rpc_sem).try_acquire_owned() {
-                    let sess = Arc::clone(&session);
-                    let rtr = Arc::clone(&router);
-                    let sd = loop_shutdown.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        dispatch_call(sess, incoming, rtr, config, sd).await;
-                    });
-                } else if let Ok(reject_permit) = Arc::clone(&task_reject_sem).try_acquire_owned() {
-                    tokio::spawn(async move {
-                        let _reject_permit = reject_permit;
-                        reject_resource_exhausted(incoming.stream).await;
-                    });
-                } else {
-                    // Reject budget is also saturated: reset inline so accept_bi() never blocks.
-                    let (mut send, mut recv) = incoming.stream.split();
-                    let _ = send.reset(RPC_CANCEL_CODE);
-                    let _ = recv.stop(RPC_CANCEL_CODE);
-                }
+                spawn_incoming_call(
+                    &session,
+                    incoming,
+                    &router,
+                    config,
+                    &loop_sd,
+                    &rpc_sem,
+                    &reject_sem,
+                );
             }
         });
+        handle.with_task(task)
+    }
 
-        RpcSessionHandle {
-            shutdown,
-            accept_task: Some(accept_task),
-            rpc_sem,
-            reject_sem,
-            max_concurrent_rpcs,
-            max_reject_tasks,
-        }
+    /// Dispatches RPC calls received from a bounded `channel` for `session`.
+    #[must_use]
+    pub fn serve_channel(
+        &self,
+        session: Arc<Session>,
+        mut rx: mpsc::Receiver<IncomingBi>,
+    ) -> RpcSessionHandle {
+        let (handle, loop_sd, rpc_sem, reject_sem) = self.new_handle();
+        let (router, config) = (Arc::clone(&self.router), self.config);
+        let task = tokio::spawn(async move {
+            loop {
+                let incoming = tokio::select! {
+                    biased;
+                    _ = loop_sd.cancelled() => break,
+                    maybe_inc = rx.recv() => match maybe_inc { Some(inc) => inc, None => break },
+                };
+                spawn_incoming_call(
+                    &session,
+                    incoming,
+                    &router,
+                    config,
+                    &loop_sd,
+                    &rpc_sem,
+                    &reject_sem,
+                );
+            }
+        });
+        handle.with_task(task)
+    }
+
+    /// Registers [`ProtocolId::RPC`] on `dispatcher` and dispatches accepted calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::Transport`] if registering the RPC route fails.
+    pub fn serve_on_dispatcher(
+        &self,
+        dispatcher: &SessionDispatcher,
+        queue_cap: usize,
+    ) -> Result<RpcSessionHandle, RpcError> {
+        let rx = dispatcher.register_bi(ProtocolId::RPC, queue_cap)?;
+        Ok(self.serve_channel(dispatcher.session(), rx))
+    }
+
+    fn new_handle(
+        &self,
+    ) -> (
+        RpcSessionHandle,
+        CancelToken,
+        Arc<Semaphore>,
+        Arc<Semaphore>,
+    ) {
+        let shutdown = CancelToken::new();
+        let rpc_sem = Arc::new(Semaphore::new(self.config.max_concurrent_rpcs));
+        let reject_sem = Arc::new(Semaphore::new(self.config.max_reject_tasks));
+        let handle = RpcSessionHandle::new(
+            shutdown.clone(),
+            Arc::clone(&rpc_sem),
+            Arc::clone(&reject_sem),
+            u32::try_from(self.config.max_concurrent_rpcs).unwrap_or(u32::MAX),
+            u32::try_from(self.config.max_reject_tasks).unwrap_or(u32::MAX),
+        );
+        (handle, shutdown, rpc_sem, reject_sem)
     }
 }

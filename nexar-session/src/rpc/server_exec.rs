@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use nexar_core::{BiStream, BoxFuture, RecvStream, SendStream};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::rpc::codec::codec_flag_for_id;
@@ -25,6 +26,34 @@ pub(crate) enum StopKind {
     Completed,
     Deadline,
     Cancelled,
+}
+
+pub(crate) fn spawn_incoming_call(
+    session: &Arc<Session>,
+    incoming: IncomingBi,
+    router: &Arc<RpcRouter>,
+    config: RpcServerConfig,
+    shutdown: &CancelToken,
+    rpc_sem: &Arc<Semaphore>,
+    reject_sem: &Arc<Semaphore>,
+) {
+    if let Ok(permit) = Arc::clone(rpc_sem).try_acquire_owned() {
+        let (sess, rtr, sd) = (Arc::clone(session), Arc::clone(router), shutdown.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            dispatch_call(sess, incoming, rtr, config, sd).await;
+        });
+    } else if let Ok(reject_permit) = Arc::clone(reject_sem).try_acquire_owned() {
+        tokio::spawn(async move {
+            let _reject_permit = reject_permit;
+            reject_resource_exhausted(incoming.stream).await;
+        });
+    } else {
+        // Reject budget is also saturated: reset inline so accept loops never block.
+        let (mut send, mut recv) = incoming.stream.split();
+        let _ = send.reset(RPC_CANCEL_CODE);
+        let _ = recv.stop(RPC_CANCEL_CODE);
+    }
 }
 
 pub(crate) async fn reject_resource_exhausted(stream: Box<dyn BiStream>) {
@@ -184,11 +213,20 @@ async fn read_single_request_or_respond(
     };
     let req = match first {
         Ok(Some(RpcFrame::Message(payload))) => payload,
-        Ok(Some(RpcFrame::TrailerOk)) | Ok(None) => {
+        Ok(Some(RpcFrame::TrailerOk)) => {
             reply_error_and_stop(
                 send,
                 recv,
                 RpcStatusError::invalid_argument("missing request message before trailer"),
+            )
+            .await;
+            return None;
+        }
+        Ok(None) => {
+            reply_error_and_stop(
+                send,
+                recv,
+                RpcStatusError::invalid_argument("unexpected EOF before request message"),
             )
             .await;
             return None;
@@ -226,7 +264,16 @@ async fn read_single_request_or_respond(
         res = read_frame_with_deadline(recv.as_mut(), max_msg, deadline) => res,
     };
     match second {
-        Ok(Some(RpcFrame::TrailerOk)) | Ok(None) => Some(req),
+        Ok(Some(RpcFrame::TrailerOk)) => Some(req),
+        Ok(None) => {
+            reply_error_and_stop(
+                send,
+                recv,
+                RpcStatusError::invalid_argument("unexpected EOF before request TrailerOk"),
+            )
+            .await;
+            None
+        }
         Ok(Some(RpcFrame::Message(_))) => {
             reply_error_and_stop(
                 send,

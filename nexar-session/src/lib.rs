@@ -6,12 +6,15 @@ pub mod admission;
 pub mod backoff;
 pub mod client;
 pub mod client_types;
+pub mod dispatch;
 pub mod dns_srv;
 pub mod handshake;
 pub mod hub;
 pub mod hub_registry;
 pub mod hub_types;
 pub mod lane;
+pub mod liveness;
+pub mod prefixed;
 pub mod relay;
 pub mod resolver;
 pub mod rpc;
@@ -33,6 +36,11 @@ pub use client_types::{
     DEFAULT_MAX_MISSED_PROBES, LivenessProbe, SessionClientConfig, SessionEvent,
     TransportLivenessProbe,
 };
+pub use dispatch::{
+    DEFAULT_MAX_INFLIGHT_PEEKS, DEFAULT_PEEK_TIMEOUT, DEFAULT_PING_CONCURRENCY,
+    DEFAULT_PING_TIMEOUT, DispatcherConfig, DispatcherStats, PING_FRAME_LEN, PING_MAGIC,
+    PING_WIRE_VERSION, ProtocolId, SessionDispatcher,
+};
 pub use dns_srv::{DEFAULT_DNS_QUERY_TIMEOUT, DnsSrvConfig, DnsSrvResolver};
 pub use handshake::{
     HANDSHAKE_MAGIC, HANDSHAKE_WIRE_VERSION, HandshakeOutcome, HandshakeResponder,
@@ -50,6 +58,8 @@ pub use lane::{
     DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_LANES, LANE_FRAME_MAGIC, LANE_FRAME_VERSION, LaneKey,
     MAX_REORDER_WINDOW, SeqFrame, SeqInbox, SeqSender,
 };
+pub use liveness::ActiveLivenessProbe;
+pub use prefixed::{PrefixedBiStream, PrefixedRecvStream};
 pub use relay::{
     ArtifactCache, ArtifactManifest, CacheStats, CachedChunkSource, CachingChunkSink,
     DEFAULT_ENVELOPE_TIMEOUT, DropReason, E2EE_NONCE_LEN, E2EE_PUBLIC_KEY_LEN, E2eeHeader,

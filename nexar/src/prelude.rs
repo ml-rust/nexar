@@ -19,10 +19,13 @@ pub use nexar_transport::Http2TunnelTransport;
 pub use nexar_transport::IpcTransport;
 
 pub use nexar_session::{
-    ArtifactCache, BackoffPolicy, ChunkBitmap, ContentRoot, GatewayBridge, MemoryArtifactCache,
-    RelayConfig, RelayEnvelope, RelayRouter, RpcCallOptions, RpcClient, RpcRouter, RpcServer,
-    Session, SessionClient, SessionClientConfig, SessionConfig, SessionHub, SessionHubConfig,
-    StreamConfig, Topic, TopicFilter, UpstreamFailover, VerifiedReceiver, VerifiedSender,
+    ActiveLivenessProbe, ArtifactCache, BackoffPolicy, ChunkBitmap, ContentRoot, DispatcherConfig,
+    DispatcherStats, GatewayBridge, MemoryArtifactCache, PING_FRAME_LEN, PING_MAGIC,
+    PING_WIRE_VERSION, PrefixedBiStream, PrefixedRecvStream, ProtocolId, RelayConfig,
+    RelayEnvelope, RelayRouter, RpcCallOptions, RpcClient, RpcRouter, RpcServer, Session,
+    SessionClient, SessionClientConfig, SessionConfig, SessionDispatcher, SessionHub,
+    SessionHubConfig, StreamConfig, Topic, TopicFilter, UpstreamFailover, VerifiedReceiver,
+    VerifiedSender,
 };
 
 #[cfg(feature = "cluster")]

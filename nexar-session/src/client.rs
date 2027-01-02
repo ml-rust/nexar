@@ -13,6 +13,7 @@ use crate::backoff::{OsRandomSource, RandomSource};
 use crate::client_types::{
     LivenessProbe, SessionClientConfig, SessionEvent, TransportLivenessProbe,
 };
+use crate::liveness::ActiveLivenessProbe;
 use crate::resolver::EndpointResolver;
 use crate::session::Session;
 use supervisor::Supervisor;
@@ -36,6 +37,10 @@ pub struct SessionClient {
 impl SessionClient {
     /// Starts a new [`SessionClient`] using [`TransportLivenessProbe`] and [`OsRandomSource`].
     ///
+    /// [`TransportLivenessProbe`] inspects passive connection stats and works with peers that do
+    /// not run a [`SessionDispatcher`](crate::dispatch::SessionDispatcher). Use
+    /// [`Self::start_active`] for active `NXPG` round-trip liveness checks.
+    ///
     /// # Errors
     ///
     /// Returns [`NexarError::InvalidConfig`] if `config` or `local_caps` fails validation.
@@ -51,6 +56,30 @@ impl SessionClient {
             local_caps,
             config,
             Arc::new(TransportLivenessProbe),
+            Arc::new(OsRandomSource),
+        )
+    }
+
+    /// Starts a new [`SessionClient`] using [`ActiveLivenessProbe`] and [`OsRandomSource`].
+    ///
+    /// Requires the remote peer to run a
+    /// [`SessionDispatcher`](crate::dispatch::SessionDispatcher) with `enable_ping: true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NexarError::InvalidConfig`] if `config` or `local_caps` fails validation.
+    pub fn start_active(
+        transport: Arc<dyn Transport>,
+        resolver: Arc<dyn EndpointResolver>,
+        local_caps: Capabilities,
+        config: SessionClientConfig,
+    ) -> Result<Self> {
+        Self::start_with_probe_and_rng(
+            transport,
+            resolver,
+            local_caps,
+            config,
+            Arc::new(ActiveLivenessProbe::new()),
             Arc::new(OsRandomSource),
         )
     }

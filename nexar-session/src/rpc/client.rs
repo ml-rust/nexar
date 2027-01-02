@@ -310,7 +310,7 @@ impl RpcClient {
                 opts.codec_id
             )));
         }
-        let (deadline_ms, deadline) = compute_deadline(opts.deadline)?;
+        let deadline = compute_deadline(opts.deadline)?;
         let (class, priority) = self.resolve_route(method_id, opts);
         let stream = run_with_deadline(deadline, async {
             self.session
@@ -322,6 +322,21 @@ impl RpcClient {
         let (send, recv) = stream.split();
         let mut send_guard = CancelSendGuard::new(send);
         let recv_guard = CancelRecvGuard::new(recv);
+
+        let deadline_ms = match deadline {
+            None => 0,
+            Some(dl) => {
+                let remaining = dl
+                    .checked_duration_since(Instant::now())
+                    .ok_or(RpcError::DeadlineExceeded)?;
+                if remaining.is_zero() {
+                    return Err(RpcError::DeadlineExceeded);
+                }
+                u64::try_from(remaining.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .max(1)
+            }
+        };
 
         let header = CallHeader {
             mode,
@@ -343,18 +358,15 @@ impl RpcClient {
     }
 }
 
-fn compute_deadline(deadline: Option<Duration>) -> Result<(u64, Option<Instant>), RpcError> {
+fn compute_deadline(deadline: Option<Duration>) -> Result<Option<Instant>, RpcError> {
     let Some(dur) = deadline else {
-        return Ok((0, None));
+        return Ok(None);
     };
     if dur.is_zero() {
         return Err(RpcError::DeadlineExceeded);
     }
     let clamped = dur.min(MAX_SAFE_TIMEOUT);
-    let ms = u64::try_from(clamped.as_millis()).unwrap_or(u64::MAX);
-    let wire_ms = if ms == 0 { 1 } else { ms };
-    let instant = Instant::now().checked_add(clamped);
-    Ok((wire_ms, instant))
+    Ok(Instant::now().checked_add(clamped))
 }
 
 async fn run_with_deadline<F, T>(deadline: Option<Instant>, fut: F) -> Result<T, RpcError>

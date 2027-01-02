@@ -196,6 +196,8 @@ pub enum RpcError {
     Cancelled,
     /// Payload or header codec error.
     Codec(String),
+    /// Stream ended cleanly before its required `TrailerOk` or `TrailerError` frame.
+    Incomplete(String),
     /// Underlying stream or session transport error.
     Transport(NexarError),
 }
@@ -221,7 +223,7 @@ impl RpcError {
             Self::Status { code, .. } => Some(*code),
             Self::DeadlineExceeded => Some(RpcStatus::DeadlineExceeded),
             Self::Cancelled => Some(RpcStatus::Cancelled),
-            Self::Codec(_) | Self::Transport(_) => None,
+            Self::Codec(_) | Self::Incomplete(_) | Self::Transport(_) => None,
         }
     }
 
@@ -251,6 +253,7 @@ impl fmt::Display for RpcError {
             Self::DeadlineExceeded => f.write_str("rpc deadline exceeded"),
             Self::Cancelled => f.write_str("rpc cancelled"),
             Self::Codec(msg) => write!(f, "rpc codec error: {msg}"),
+            Self::Incomplete(msg) => write!(f, "rpc incomplete stream: {msg}"),
             Self::Transport(err) => write!(f, "rpc transport error: {err}"),
         }
     }
@@ -260,7 +263,11 @@ impl Error for RpcError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Transport(err) => Some(err),
-            Self::Status { .. } | Self::DeadlineExceeded | Self::Cancelled | Self::Codec(_) => None,
+            Self::Status { .. }
+            | Self::DeadlineExceeded
+            | Self::Cancelled
+            | Self::Codec(_)
+            | Self::Incomplete(_) => None,
         }
     }
 }

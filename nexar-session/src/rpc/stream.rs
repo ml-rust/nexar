@@ -221,12 +221,12 @@ impl RpcRecvStream {
 
     /// Reads the next raw message frame.
     ///
-    /// Returns `Ok(None)` on `TrailerOk` or clean EOF.
+    /// Returns `Ok(None)` only after receiving a terminal `TrailerOk`.
     ///
     /// # Errors
     ///
     /// Returns [`RpcError::DeadlineExceeded`], [`RpcError::Cancelled`], [`RpcError::Status`],
-    /// [`RpcError::Codec`], or [`RpcError::Transport`].
+    /// [`RpcError::Codec`], [`RpcError::Incomplete`], or [`RpcError::Transport`].
     pub async fn recv_bytes(&mut self) -> Result<Option<Bytes>, RpcError> {
         if self.eof {
             return Ok(None);
@@ -239,9 +239,16 @@ impl RpcRecvStream {
             read_frame_with_deadline(recv.as_mut(), self.max_message_bytes, self.deadline).await;
         match frame_res {
             Ok(Some(RpcFrame::Message(payload))) => Ok(Some(payload)),
-            Ok(Some(RpcFrame::TrailerOk)) | Ok(None) => {
+            Ok(Some(RpcFrame::TrailerOk)) => {
                 self.eof = true;
                 Ok(None)
+            }
+            Ok(None) => {
+                self.eof = true;
+                self.abort_stream();
+                Err(RpcError::Incomplete(
+                    "unexpected EOF before RPC TrailerOk".into(),
+                ))
             }
             Ok(Some(RpcFrame::TrailerError(status_err))) => {
                 self.eof = true;
@@ -314,7 +321,7 @@ impl RpcUnaryReply {
     /// # Errors
     ///
     /// Returns [`RpcError::DeadlineExceeded`], [`RpcError::Cancelled`], [`RpcError::Status`],
-    /// [`RpcError::Codec`], or [`RpcError::Transport`].
+    /// [`RpcError::Codec`], [`RpcError::Incomplete`], or [`RpcError::Transport`].
     pub async fn recv_bytes(mut self) -> Result<Bytes, RpcError> {
         let max_msg = self.max_message_bytes;
         let deadline = self.deadline;
@@ -327,9 +334,15 @@ impl RpcUnaryReply {
             Ok(Some(RpcFrame::Message(payload))) => {
                 let trailer = read_frame_with_deadline(&mut *recv, max_msg, deadline).await;
                 match trailer {
-                    Ok(Some(RpcFrame::TrailerOk)) | Ok(None) => {
+                    Ok(Some(RpcFrame::TrailerOk)) => {
                         self.done = true;
                         Ok(payload)
+                    }
+                    Ok(None) => {
+                        self.done = true;
+                        Err(RpcError::Incomplete(
+                            "unexpected EOF before RPC TrailerOk".into(),
+                        ))
                     }
                     Ok(Some(RpcFrame::TrailerError(status_err))) => {
                         self.done = true;
@@ -345,10 +358,16 @@ impl RpcUnaryReply {
                 self.done = true;
                 Err(RpcError::from_status_error(status_err))
             }
-            Ok(Some(RpcFrame::TrailerOk)) | Ok(None) => {
+            Ok(Some(RpcFrame::TrailerOk)) => {
                 self.done = true;
                 Err(RpcError::Codec(
                     "missing unary reply message before trailer".into(),
+                ))
+            }
+            Ok(None) => {
+                self.done = true;
+                Err(RpcError::Incomplete(
+                    "unexpected EOF before unary reply message and TrailerOk".into(),
                 ))
             }
             Err(err) => Err(err),

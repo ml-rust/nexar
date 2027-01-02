@@ -190,6 +190,14 @@ async fn finalize_stream_writer(
         }
         StopKind::Completed => match res {
             Some(Ok(())) => {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    send_trailer_error(
+                        send,
+                        RpcStatusError::deadline_exceeded("rpc deadline exceeded"),
+                    )
+                    .await;
+                    return;
+                }
                 let timeout = response_write_timeout(deadline);
                 let write_res = tokio::time::timeout(timeout, async {
                     write_frame(send.as_mut(), &RpcFrame::TrailerOk, max_msg).await?;

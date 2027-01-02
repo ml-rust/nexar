@@ -400,7 +400,7 @@ fn evict_matching_unlocked(
     intermediates_only: bool,
 ) {
     let limits = &shared.config.revocation_limits;
-    let doomed_ids: Vec<SessionId> = shared
+    let doomed: Vec<(SessionId, Arc<Session>)> = shared
         .registry
         .all_sessions()
         .into_iter()
@@ -411,12 +411,12 @@ fn evict_matching_unlocked(
             }
             revocation.is_claims_revoked_with_limits(claims, limits)
         })
-        .map(|s| s.session_id())
+        .map(|s| (s.session_id(), s))
         .collect();
-    if doomed_ids.is_empty() {
+    if doomed.is_empty() {
         return;
     }
-    let evicted = shared.registry.remove_ids(&doomed_ids);
+    let evicted = shared.registry.remove_if_same_batch(&doomed);
     if !evicted.is_empty() {
         shared.evict_sessions(evicted);
     }
