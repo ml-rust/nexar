@@ -39,10 +39,12 @@ cyphr-core = { version = "0.1", default-features = false }
 cyphr-identity = { version = "0.1", default-features = false }
 cyphr-keys = { version = "0.1", default-features = false }
 cyphr-pki = { version = "0.1", default-features = false }
+cyphr-primitives = { version = "0.1", default-features = false }
 cyphr-quic = { version = "0.1", default-features = false }
 cyphr-tls = { version = "0.1", default-features = false }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "bloom"] }
 quinn-proto = { version = "0.11", default-features = false }
+rustix = { version = "1", default-features = false, features = ["fs", "mm", "process", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["full"] }

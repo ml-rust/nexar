@@ -10,6 +10,7 @@ repository.workspace = true
 [features]
 default = []
 http-tunnel = ["dep:h2", "dep:http"]
+ipc = ["dep:cyphr-primitives", "dep:rustix"]
 
 [dependencies]
 arc-swap.workspace = true
@@ -19,6 +20,7 @@ cyphr-core = { workspace = true, features = ["std"] }
 cyphr-identity = { workspace = true, features = ["std"] }
 cyphr-keys = { workspace = true, features = ["std"] }
 cyphr-pki = { workspace = true, features = ["std"] }
+cyphr-primitives = { workspace = true, optional = true, features = ["std"] }
 cyphr-quic = { workspace = true, features = ["runtime-tokio"] }
 cyphr-tls = { workspace = true, features = ["std"] }
 h2 = { workspace = true, optional = true }
@@ -26,6 +28,7 @@ http = { workspace = true, optional = true }
 nexar-core.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
+rustix = { workspace = true, optional = true }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 tokio.workspace = true
