@@ -9,12 +9,12 @@ repository.workspace = true
 
 [dependencies]
 bytes.workspace = true
+cyphr-core = { workspace = true, features = ["std"] }
 nexar-core.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-cyphr-core = { workspace = true, features = ["std"] }
 cyphr-identity = { workspace = true, features = ["std"] }
 cyphr-keys = { workspace = true, features = ["std"] }
 cyphr-pki = { workspace = true, features = ["std"] }

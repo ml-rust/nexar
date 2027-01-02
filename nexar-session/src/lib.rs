@@ -2,12 +2,28 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backoff;
+pub mod client;
+pub mod client_types;
+pub mod dns_srv;
 pub mod handshake;
 pub mod lane;
+pub mod resolver;
 pub mod scheduler;
 pub mod session;
 mod session_forward;
 
+pub use backoff::{
+    BackoffPolicy, BackoffState, DEFAULT_BACKOFF_MULTIPLIER, DEFAULT_INITIAL_BACKOFF,
+    DEFAULT_MAX_BACKOFF, DEFAULT_RESET_AFTER, OsRandomSource, RandomSource, SeededRng,
+};
+pub use client::SessionClient;
+pub use client_types::{
+    DEFAULT_EVENT_CAPACITY, DEFAULT_LIVENESS_INTERVAL, DEFAULT_LIVENESS_TIMEOUT,
+    DEFAULT_MAX_MISSED_PROBES, LivenessProbe, SessionClientConfig, SessionEvent,
+    TransportLivenessProbe,
+};
+pub use dns_srv::{DEFAULT_DNS_QUERY_TIMEOUT, DnsSrvConfig, DnsSrvResolver};
 pub use handshake::{
     HANDSHAKE_MAGIC, HANDSHAKE_WIRE_VERSION, HandshakeOutcome, HandshakeResponder,
     MAX_HANDSHAKE_BYTES, RejectCode, SessionAccept, SessionConnRole, SessionHello, SessionReject,
@@ -17,6 +33,9 @@ pub use handshake::{
 pub use lane::{
     DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_LANES, LANE_FRAME_MAGIC, LANE_FRAME_VERSION, LaneKey,
     MAX_REORDER_WINDOW, SeqFrame, SeqInbox, SeqSender,
+};
+pub use resolver::{
+    EndpointResolver, ResolvedEndpoint, SrvRecord, StaticEndpointResolver, order_srv_records,
 };
 pub use scheduler::{
     DEFAULT_MAX_INFLIGHT_BYTES, OutboundPermit, OutboundScheduler, SchedulerConfig,
