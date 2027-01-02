@@ -263,3 +263,164 @@ async fn register_uni_rejected_when_disabled_and_drop_stops_accept() {
     drop(disp);
     srv.close(0, "done");
 }
+
+#[tokio::test]
+async fn disconnect_unblocks_idle_bi_and_uni_and_closes_registration() {
+    let (srv, cli) = sim_pair(4).await;
+    let cfg = DispatcherConfig {
+        enable_uni: true,
+        ..DispatcherConfig::default()
+    };
+    let disp = SessionDispatcher::start(Arc::clone(&srv), cfg).unwrap();
+    let mut bi_rx = disp.register_bi(ProtocolId::custom(*b"ECHO"), 4).unwrap();
+    let mut uni_rx = disp.register_uni(ProtocolId::custom(*b"UNIS"), 4).unwrap();
+
+    // Disconnect peer while dispatcher is retained and shutdown() is NOT called.
+    cli.close(0, "peer gone");
+
+    let (bi_res, uni_res) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(bi_rx.recv(), uni_rx.recv())
+    })
+    .await
+    .unwrap();
+    assert!(bi_res.is_none());
+    assert!(uni_res.is_none());
+
+    assert!(matches!(
+        disp.register_bi(ProtocolId::custom(*b"ECHO"), 4),
+        Err(NexarError::Closed)
+    ));
+    assert!(matches!(
+        disp.register_uni(ProtocolId::custom(*b"UNIS"), 4),
+        Err(NexarError::Closed)
+    ));
+    drop(disp);
+}
+
+#[tokio::test]
+async fn shutdown_rejects_post_close_registration() {
+    let (srv, _cli) = sim_pair(5).await;
+    let cfg = DispatcherConfig {
+        enable_uni: true,
+        ..DispatcherConfig::default()
+    };
+    let disp = SessionDispatcher::start(Arc::clone(&srv), cfg).unwrap();
+    disp.shutdown();
+    assert!(matches!(
+        disp.register_bi(ProtocolId::custom(*b"ECHO"), 2),
+        Err(NexarError::Closed)
+    ));
+    assert!(matches!(
+        disp.register_uni(ProtocolId::custom(*b"UNIS"), 2),
+        Err(NexarError::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn dropped_consumer_allows_reregistration_without_unregister() {
+    let (srv, cli) = sim_pair(6).await;
+    let cfg = DispatcherConfig {
+        enable_uni: true,
+        ..DispatcherConfig::default()
+    };
+    let disp = SessionDispatcher::start(Arc::clone(&srv), cfg).unwrap();
+    let bi_proto = ProtocolId::custom(*b"ECHO");
+    let uni_proto = ProtocolId::custom(*b"UNIS");
+
+    let bi_rx1 = disp.register_bi(bi_proto, 2).unwrap();
+    assert!(matches!(
+        disp.register_bi(bi_proto, 2),
+        Err(NexarError::InvalidConfig(_))
+    ));
+    drop(bi_rx1);
+    let mut bi_rx2 = disp.register_bi(bi_proto, 2).unwrap();
+
+    let uni_rx1 = disp.register_uni(uni_proto, 2).unwrap();
+    assert!(matches!(
+        disp.register_uni(uni_proto, 2),
+        Err(NexarError::InvalidConfig(_))
+    ));
+    drop(uni_rx1);
+    let mut uni_rx2 = disp.register_uni(uni_proto, 2).unwrap();
+
+    let (mut bs, _br) = cli
+        .open_bi(TrafficClass::Data, Priority::INTERACTIVE)
+        .await
+        .unwrap()
+        .split();
+    bs.write_chunk(Bytes::from_static(b"ECHOok")).await.unwrap();
+    bs.finish().await.unwrap();
+    let binc = tokio::time::timeout(Duration::from_secs(2), bi_rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, mut br_in) = binc.stream.split();
+    assert_eq!(
+        br_in.read_exact(6).await.unwrap(),
+        Bytes::from_static(b"ECHOok")
+    );
+
+    let mut us = cli
+        .open_uni(TrafficClass::Data, Priority::INTERACTIVE)
+        .await
+        .unwrap();
+    us.write_chunk(Bytes::from_static(b"UNISok")).await.unwrap();
+    us.finish().await.unwrap();
+    let mut uinc = tokio::time::timeout(Duration::from_secs(2), uni_rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        uinc.stream.read_exact(6).await.unwrap(),
+        Bytes::from_static(b"UNISok")
+    );
+    disp.shutdown();
+}
+
+#[tokio::test]
+async fn incoming_stream_on_dropped_consumer_prunes_and_counts_unknown() {
+    let (srv, cli) = sim_pair(7).await;
+    let disp = SessionDispatcher::start(Arc::clone(&srv), DispatcherConfig::default()).unwrap();
+    let proto = ProtocolId::custom(*b"ECHO");
+
+    let rx = disp.register_bi(proto, 2).unwrap();
+    drop(rx);
+
+    let (mut s, mut r) = cli
+        .open_bi(TrafficClass::Data, Priority::INTERACTIVE)
+        .await
+        .unwrap()
+        .split();
+    s.write_chunk(Bytes::from_static(b"ECHOhi")).await.unwrap();
+    s.finish().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), r.read_chunk(1)).await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while disp.stats().unknown_protocol < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(disp.stats().unknown_protocol, 1);
+
+    // Re-registration succeeds after pruning.
+    let mut rx2 = disp.register_bi(proto, 2).unwrap();
+    let (mut s2, _r2) = cli
+        .open_bi(TrafficClass::Data, Priority::INTERACTIVE)
+        .await
+        .unwrap()
+        .split();
+    s2.write_chunk(Bytes::from_static(b"ECHO2!")).await.unwrap();
+    s2.finish().await.unwrap();
+    let inc = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, mut srv_r) = inc.stream.split();
+    assert_eq!(
+        srv_r.read_exact(6).await.unwrap(),
+        Bytes::from_static(b"ECHO2!")
+    );
+    disp.shutdown();
+}

@@ -5,7 +5,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use nexar_core::{RecvStream, SendStream, TrafficClass};
+use nexar_core::{NexarError, RecvStream, Result, SendStream, TrafficClass};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::Instant;
@@ -20,10 +20,66 @@ use crate::session::{IncomingBi, IncomingUni, Session};
 const MAGIC_LEN: usize = 4;
 const MAX_SAFE_TIMEOUT: Duration = Duration::from_secs(86_400 * 365);
 
+pub(crate) struct RouteTable<T> {
+    closed: bool,
+    routes: HashMap<ProtocolId, mpsc::Sender<T>>,
+}
+
+impl<T> RouteTable<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            closed: false,
+            routes: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.closed = true;
+        self.routes.clear();
+    }
+
+    pub(crate) fn get(&self, protocol: ProtocolId) -> Option<mpsc::Sender<T>> {
+        self.routes.get(&protocol).cloned()
+    }
+
+    pub(crate) fn register(
+        &mut self,
+        dir: &str,
+        protocol: ProtocolId,
+        queue_cap: usize,
+    ) -> Result<mpsc::Receiver<T>> {
+        if self.closed {
+            return Err(NexarError::Closed);
+        }
+        if self.routes.get(&protocol).is_some_and(|tx| !tx.is_closed()) {
+            return Err(NexarError::InvalidConfig(format!(
+                "{dir} protocol {protocol:?} is already registered"
+            )));
+        }
+        let (tx, rx) = mpsc::channel(queue_cap);
+        self.routes.insert(protocol, tx);
+        Ok(rx)
+    }
+
+    pub(crate) fn unregister(&mut self, protocol: ProtocolId) {
+        self.routes.remove(&protocol);
+    }
+
+    pub(crate) fn prune_if_closed(&mut self, protocol: ProtocolId) {
+        if self
+            .routes
+            .get(&protocol)
+            .is_some_and(mpsc::Sender::is_closed)
+        {
+            self.routes.remove(&protocol);
+        }
+    }
+}
+
 pub(super) async fn run_bi_accept_loop(
     session: Arc<Session>,
     config: DispatcherConfig,
-    routes: Arc<RwLock<HashMap<ProtocolId, mpsc::Sender<IncomingBi>>>>,
+    routes: Arc<RwLock<RouteTable<IncomingBi>>>,
     stats: Arc<AtomicDispatcherStats>,
     peek_sem: Arc<Semaphore>,
     ping_sem: Arc<Semaphore>,
@@ -64,6 +120,10 @@ pub(super) async fn run_bi_accept_loop(
             .await;
         });
     }
+    routes
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .close();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -72,7 +132,7 @@ async fn peek_and_route_bi(
     mut send: Box<dyn SendStream>,
     mut recv: Box<dyn RecvStream>,
     config: DispatcherConfig,
-    routes: Arc<RwLock<HashMap<ProtocolId, mpsc::Sender<IncomingBi>>>>,
+    routes: Arc<RwLock<RouteTable<IncomingBi>>>,
     stats: Arc<AtomicDispatcherStats>,
     peek_permit: OwnedSemaphorePermit,
     ping_sem: Arc<Semaphore>,
@@ -104,8 +164,7 @@ async fn peek_and_route_bi(
     let sender = routes
         .read()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&protocol)
-        .cloned();
+        .get(protocol);
     let Some(tx) = sender else {
         abort_bi(send.as_mut(), recv.as_mut());
         stats.inc_unknown_protocol();
@@ -128,6 +187,10 @@ async fn peek_and_route_bi(
         Err(TrySendError::Closed(rejected)) => {
             let (mut s, mut r) = rejected.stream.split();
             abort_bi(s.as_mut(), r.as_mut());
+            routes
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .prune_if_closed(protocol);
             stats.inc_unknown_protocol();
         }
     }
@@ -136,7 +199,7 @@ async fn peek_and_route_bi(
 pub(super) async fn run_uni_accept_loop(
     session: Arc<Session>,
     config: DispatcherConfig,
-    routes: Arc<RwLock<HashMap<ProtocolId, mpsc::Sender<IncomingUni>>>>,
+    routes: Arc<RwLock<RouteTable<IncomingUni>>>,
     stats: Arc<AtomicDispatcherStats>,
     peek_sem: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -172,13 +235,17 @@ pub(super) async fn run_uni_accept_loop(
             .await;
         });
     }
+    routes
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .close();
 }
 
 async fn peek_and_route_uni(
     class: TrafficClass,
     mut recv: Box<dyn RecvStream>,
     peek_timeout: Duration,
-    routes: Arc<RwLock<HashMap<ProtocolId, mpsc::Sender<IncomingUni>>>>,
+    routes: Arc<RwLock<RouteTable<IncomingUni>>>,
     stats: Arc<AtomicDispatcherStats>,
     peek_permit: OwnedSemaphorePermit,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -194,11 +261,11 @@ async fn peek_and_route_uni(
         stats.inc_peek_failed();
         return;
     };
+    let protocol = ProtocolId(magic);
     let sender = routes
         .read()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&ProtocolId(magic))
-        .cloned();
+        .get(protocol);
     let Some(tx) = sender else {
         stop_uni(recv.as_mut());
         stats.inc_unknown_protocol();
@@ -216,6 +283,10 @@ async fn peek_and_route_uni(
         }
         Err(TrySendError::Closed(mut rejected)) => {
             stop_uni(rejected.stream.as_mut());
+            routes
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .prune_if_closed(protocol);
             stats.inc_unknown_protocol();
         }
     }

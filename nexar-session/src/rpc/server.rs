@@ -426,9 +426,16 @@ impl RpcServer {
 
     /// Registers [`ProtocolId::RPC`] on `dispatcher` and dispatches accepted calls.
     ///
+    /// If a previous RPC consumer was dropped without unregistering, this call replaces the
+    /// closed route atomically. To hot-restart on the same dispatcher, await
+    /// [`RpcSessionHandle::wait`] after [`RpcSessionHandle::shutdown`] so the stopped accept task
+    /// drops its receiver first.
+    ///
     /// # Errors
     ///
-    /// Returns [`RpcError::Transport`] if registering the RPC route fails.
+    /// Returns [`RpcError::Transport`] wrapping [`nexar_core::NexarError::Closed`] if the
+    /// dispatcher or session is closed, or [`nexar_core::NexarError::InvalidConfig`] if
+    /// `queue_cap == 0` or a live RPC receiver is already registered.
     pub fn serve_on_dispatcher(
         &self,
         dispatcher: &SessionDispatcher,

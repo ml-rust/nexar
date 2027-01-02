@@ -1,6 +1,5 @@
 //! Single-owner protocol dispatcher multiplexing one [`Session`] by 4-byte stream magic.
 
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
@@ -17,7 +16,7 @@ mod ping;
 pub use ping::{PING_FRAME_LEN, PING_MAGIC, PING_WIRE_VERSION};
 pub(crate) use ping::{decode_ping_frame, encode_ping_frame};
 
-use accept_loop::{run_bi_accept_loop, run_uni_accept_loop};
+use accept_loop::{RouteTable, run_bi_accept_loop, run_uni_accept_loop};
 use ping::AtomicDispatcherStats;
 
 use crate::session::{IncomingBi, IncomingUni, Session};
@@ -145,8 +144,8 @@ pub struct DispatcherStats {
 pub struct SessionDispatcher {
     session: Arc<Session>,
     config: DispatcherConfig,
-    bi_routes: Arc<RwLock<HashMap<ProtocolId, mpsc::Sender<IncomingBi>>>>,
-    uni_routes: Arc<RwLock<HashMap<ProtocolId, mpsc::Sender<IncomingUni>>>>,
+    bi_routes: Arc<RwLock<RouteTable<IncomingBi>>>,
+    uni_routes: Arc<RwLock<RouteTable<IncomingUni>>>,
     stats: Arc<AtomicDispatcherStats>,
     shutdown_tx: watch::Sender<bool>,
     bi_task: Mutex<Option<JoinHandle<()>>>,
@@ -164,8 +163,8 @@ impl SessionDispatcher {
     /// Returns [`NexarError::InvalidConfig`] if `config` fails validation.
     pub fn start(session: Arc<Session>, config: DispatcherConfig) -> Result<Arc<Self>> {
         config.validate()?;
-        let bi_routes = Arc::new(RwLock::new(HashMap::new()));
-        let uni_routes = Arc::new(RwLock::new(HashMap::new()));
+        let bi_routes = Arc::new(RwLock::new(RouteTable::new()));
+        let uni_routes = Arc::new(RwLock::new(RouteTable::new()));
         let stats = Arc::new(AtomicDispatcherStats::default());
         let bi_peek_sem = Arc::new(Semaphore::new(config.max_inflight_peeks));
         let uni_peek_sem = Arc::new(Semaphore::new(config.max_inflight_peeks));
@@ -208,10 +207,14 @@ impl SessionDispatcher {
 
     /// Registers a bounded receive queue for bidirectional streams matching `protocol`.
     ///
+    /// If a previous receiver for `protocol` was dropped without calling [`Self::unregister_bi`],
+    /// this call replaces the closed sender atomically.
+    ///
     /// # Errors
     ///
-    /// Returns [`NexarError::InvalidConfig`] if `queue_cap == 0` or `protocol` is already
-    /// registered.
+    /// Returns [`NexarError::Closed`] if the dispatcher or session is closed.
+    /// Returns [`NexarError::InvalidConfig`] if `queue_cap == 0` or a live receiver is already
+    /// registered for `protocol`.
     pub fn register_bi(
         &self,
         protocol: ProtocolId,
@@ -226,14 +229,11 @@ impl SessionDispatcher {
             .bi_routes
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if routes.contains_key(&protocol) {
-            return Err(NexarError::InvalidConfig(format!(
-                "bidirectional protocol {protocol:?} is already registered"
-            )));
+        if self.session.is_closed() {
+            routes.close();
+            return Err(NexarError::Closed);
         }
-        let (tx, rx) = mpsc::channel(queue_cap);
-        routes.insert(protocol, tx);
-        Ok(rx)
+        routes.register("bidirectional", protocol, queue_cap)
     }
 
     /// Removes any bidirectional route registered for `protocol`.
@@ -242,15 +242,19 @@ impl SessionDispatcher {
             .bi_routes
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        routes.remove(&protocol);
+        routes.unregister(protocol);
     }
 
     /// Registers a bounded receive queue for unidirectional streams matching `protocol`.
     ///
+    /// If a previous receiver for `protocol` was dropped without calling [`Self::unregister_uni`],
+    /// this call replaces the closed sender atomically.
+    ///
     /// # Errors
     ///
-    /// Returns [`NexarError::InvalidConfig`] if `enable_uni` is false, `queue_cap == 0`, or
-    /// `protocol` is already registered.
+    /// Returns [`NexarError::Closed`] if the dispatcher or session is closed.
+    /// Returns [`NexarError::InvalidConfig`] if `enable_uni` is false, `queue_cap == 0`, or a
+    /// live receiver is already registered for `protocol`.
     pub fn register_uni(
         &self,
         protocol: ProtocolId,
@@ -270,14 +274,11 @@ impl SessionDispatcher {
             .uni_routes
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if routes.contains_key(&protocol) {
-            return Err(NexarError::InvalidConfig(format!(
-                "unidirectional protocol {protocol:?} is already registered"
-            )));
+        if self.session.is_closed() {
+            routes.close();
+            return Err(NexarError::Closed);
         }
-        let (tx, rx) = mpsc::channel(queue_cap);
-        routes.insert(protocol, tx);
-        Ok(rx)
+        routes.register("unidirectional", protocol, queue_cap)
     }
 
     /// Removes any unidirectional route registered for `protocol`.
@@ -286,7 +287,7 @@ impl SessionDispatcher {
             .uni_routes
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        routes.remove(&protocol);
+        routes.unregister(protocol);
     }
 
     /// Returns a cloned handle to the underlying [`Session`].
@@ -307,18 +308,18 @@ impl SessionDispatcher {
         }
     }
 
-    /// Signals shutdown to pending peek/ping tasks, aborts accept loops, and clears route queues
-    /// so downstream receivers observe closure immediately.
+    /// Signals shutdown to pending peek/ping tasks, closes and clears route tables so downstream
+    /// receivers observe closure immediately, and aborts accept loops.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         self.bi_routes
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+            .close();
         self.uni_routes
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+            .close();
         if let Some(task) = self
             .bi_task
             .lock()

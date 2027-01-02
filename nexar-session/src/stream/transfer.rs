@@ -121,11 +121,14 @@ pub struct VerifiedSender;
 impl VerifiedSender {
     /// Registers [`ProtocolId::VERIFIED_STREAM`] on `dispatcher` and returns its bounded queue.
     ///
-    /// Callers spawn concurrent [`Self::serve_transfer`] tasks for each accepted stream.
+    /// Callers spawn concurrent [`Self::serve_transfer`] tasks for each accepted stream. If a
+    /// previous receiver was dropped without unregistering, this call replaces the closed route
+    /// atomically.
     ///
     /// # Errors
     ///
-    /// Returns [`NexarError::InvalidConfig`] if `queue_cap == 0` or the protocol is already
+    /// Returns [`NexarError::Closed`] if the dispatcher or session is closed.
+    /// Returns [`NexarError::InvalidConfig`] if `queue_cap == 0` or a live receiver is already
     /// registered.
     pub fn serve_on_dispatcher(
         dispatcher: &SessionDispatcher,
