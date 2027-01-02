@@ -49,7 +49,32 @@ fn ip_rate_key_normalizes_ipv4_mapped_v6() {
     let v6 = sock_peer(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
     assert_eq!(
         IpRateKey::from_peer_addr(&v6),
-        IpRateKey::Socket(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        IpRateKey::Socket(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+    );
+
+    let same_prefix_a = sock_peer(
+        IpAddr::V6("2001:db8:1:2::1".parse::<Ipv6Addr>().unwrap()),
+        443,
+    );
+    let same_prefix_b = sock_peer(
+        IpAddr::V6(
+            "2001:db8:1:2:ffff:ffff:ffff:ffff"
+                .parse::<Ipv6Addr>()
+                .unwrap(),
+        ),
+        443,
+    );
+    let other_prefix = sock_peer(
+        IpAddr::V6("2001:db8:1:3::1".parse::<Ipv6Addr>().unwrap()),
+        443,
+    );
+    assert_eq!(
+        IpRateKey::from_peer_addr(&same_prefix_a),
+        IpRateKey::from_peer_addr(&same_prefix_b)
+    );
+    assert_ne!(
+        IpRateKey::from_peer_addr(&same_prefix_a),
+        IpRateKey::from_peer_addr(&other_prefix)
     );
     assert_eq!(
         IpRateKey::from_peer_addr(&PeerAddr::Unix(None)),

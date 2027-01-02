@@ -239,9 +239,6 @@ impl RelayRouter {
                     DropReason::InvalidSignature,
                 );
             }
-            if !self.lock().seen.check_and_insert_now(env.header.id) {
-                return self.drop_with(&self.stats.dropped_duplicate, DropReason::Duplicate);
-            }
             sig_verified = true;
         }
 
@@ -255,10 +252,7 @@ impl RelayRouter {
         }
     }
 
-    fn commit_seen_if_needed(&self, id: crate::relay::envelope::EnvelopeId, already: bool) -> bool {
-        if already {
-            return true;
-        }
+    fn commit_seen_if_needed(&self, id: crate::relay::envelope::EnvelopeId) -> bool {
         if !self.lock().seen.check_and_insert_now(id) {
             self.stats.dropped_duplicate.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -297,7 +291,11 @@ impl RelayRouter {
         let Some(forwarded) = prepare_forward(self.local_peer, env) else {
             return self.drop_with(&self.stats.dropped_ttl, DropReason::TtlExhausted);
         };
-        let candidates = self.lock().collect_unicast_candidates(
+        let mut st = self.lock();
+        if st.seen.contains_now(&forwarded.header.id) {
+            return self.drop_with(&self.stats.dropped_duplicate, DropReason::Duplicate);
+        }
+        let candidates = st.collect_unicast_candidates(
             target,
             self.local_peer,
             incoming_peer,
@@ -306,12 +304,6 @@ impl RelayRouter {
         if candidates.is_empty() {
             return self.drop_with(&self.stats.dropped_unroutable, DropReason::Unroutable);
         }
-        if !self.commit_seen_if_needed(forwarded.header.id, sig_verified) {
-            return RouteOutcome {
-                dropped_reason: Some(DropReason::Duplicate),
-                ..RouteOutcome::default()
-            };
-        }
         let (sent, dead_peers) = try_send_first(
             candidates,
             &forwarded,
@@ -319,11 +311,13 @@ impl RelayRouter {
             &self.stats,
         );
         if !dead_peers.is_empty() {
-            self.lock().cleanup_dead_peers(&dead_peers);
+            st.cleanup_dead_peers(&dead_peers);
         }
         if sent == 0 {
             self.drop_with(&self.stats.dropped_unroutable, DropReason::Unroutable)
         } else {
+            let _ = st.seen.check_and_insert_now(forwarded.header.id);
+            drop(st);
             self.stats.forwarded.fetch_add(1, Ordering::Relaxed);
             RouteOutcome {
                 forwarded_peers: sent,
@@ -339,24 +333,25 @@ impl RelayRouter {
                 DropReason::InvalidSignature,
             );
         }
-        if !self.commit_seen_if_needed(env.header.id, sig_verified) {
-            return RouteOutcome {
-                dropped_reason: Some(DropReason::Duplicate),
-                ..RouteOutcome::default()
-            };
+        let env_id = env.header.id;
+        let mut st = self.lock();
+        if st.seen.contains_now(&env_id) {
+            return self.drop_with(&self.stats.dropped_duplicate, DropReason::Duplicate);
         }
-        let inbox = self.lock().local_peer_inbox.clone();
+        let inbox = st.local_peer_inbox.clone();
         let failed_tx = inbox.clone();
         let (outcome, closed) = send_to_inbox(inbox, env, &self.stats);
-        if closed && let Some(ref tx) = failed_tx {
-            let mut st = self.lock();
-            if st
+        if outcome.delivered_local > 0 {
+            let _ = st.seen.check_and_insert_now(env_id);
+        }
+        if closed
+            && let Some(ref tx) = failed_tx
+            && st
                 .local_peer_inbox
                 .as_ref()
                 .is_some_and(|cur| cur.same_channel(tx))
-            {
-                st.local_peer_inbox = None;
-            }
+        {
+            st.local_peer_inbox = None;
         }
         outcome
     }
@@ -392,32 +387,50 @@ impl RelayRouter {
                 DropReason::InvalidSignature,
             );
         }
-        if !self.commit_seen_if_needed(env.header.id, sig_verified) {
+        let env_id = env.header.id;
+        let (mut remaining_env, pre_forwarded) = if local_targets.is_empty() {
+            let Some(forwarded) = prepare_forward(self.local_peer, env) else {
+                return self.drop_with(&self.stats.dropped_ttl, DropReason::TtlExhausted);
+            };
+            (None, Some(forwarded))
+        } else {
+            (Some(env), None)
+        };
+        if !self.commit_seen_if_needed(env_id) {
             return RouteOutcome {
                 dropped_reason: Some(DropReason::Duplicate),
                 ..RouteOutcome::default()
             };
         }
 
-        let (delivered_local, dead_subs) = fanout_items(
-            local_targets,
-            &env,
-            self.config.slow_consumer_policy,
-            &self.stats,
-        );
-        if delivered_local > 0 {
-            self.stats
-                .delivered_local
-                .fetch_add(delivered_local as u64, Ordering::Relaxed);
-        }
-        if !dead_subs.is_empty() {
-            self.lock().remove_local_subs(&dead_subs);
+        let mut delivered_local = 0usize;
+        if let Some(ref env_ref) = remaining_env {
+            let (delivered, dead_subs) = fanout_items(
+                local_targets,
+                env_ref,
+                self.config.slow_consumer_policy,
+                &self.stats,
+            );
+            delivered_local = delivered;
+            if delivered_local > 0 {
+                self.stats
+                    .delivered_local
+                    .fetch_add(delivered_local as u64, Ordering::Relaxed);
+            }
+            if !dead_subs.is_empty() {
+                self.lock().remove_local_subs(&dead_subs);
+            }
         }
 
         let mut forwarded_peers = 0usize;
         let mut dropped_reason = None;
         if !peer_targets.is_empty() {
-            if let Some(forwarded) = prepare_forward(self.local_peer, env) {
+            let forwarded = pre_forwarded.or_else(|| {
+                remaining_env
+                    .take()
+                    .and_then(|e| prepare_forward(self.local_peer, e))
+            });
+            if let Some(forwarded) = forwarded {
                 let (sent, dead_peers) = fanout_items(
                     peer_targets,
                     &forwarded,

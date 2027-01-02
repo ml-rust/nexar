@@ -5,7 +5,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
 use nexar_core::{NexarError, PeerId, Priority, RecvStream, Result, TrafficClass};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -29,7 +28,7 @@ pub fn current_time_ms() -> u64 {
     u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Writes one length-prefixed canonical [`RelayEnvelope`] using [`DEFAULT_ENVELOPE_TIMEOUT`].
+/// Writes one canonical `NXRL` [`RelayEnvelope`] using [`DEFAULT_ENVELOPE_TIMEOUT`].
 ///
 /// # Errors
 ///
@@ -38,7 +37,7 @@ pub async fn send_envelope_on_session(session: &Session, env: &RelayEnvelope) ->
     send_envelope_on_session_timeout(session, env, DEFAULT_ENVELOPE_TIMEOUT).await
 }
 
-/// Writes one length-prefixed canonical [`RelayEnvelope`] bounded by `timeout`.
+/// Writes one canonical `NXRL` [`RelayEnvelope`] bounded by `timeout`.
 ///
 /// # Errors
 ///
@@ -55,14 +54,10 @@ pub async fn send_envelope_on_session_timeout(
             max: MAX_ENVELOPE_WIRE_BYTES as u64,
         });
     }
-    let len_u32 = u32::try_from(encoded.len())
-        .map_err(|_| NexarError::EncodeFailed("envelope wire length overflows u32".into()))?;
     let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
     tokio::time::timeout(timeout, async {
         let mut send = session
             .open_uni(TrafficClass::Control, Priority::CONTROL)
-            .await?;
-        send.write_chunk(Bytes::copy_from_slice(&len_u32.to_le_bytes()))
             .await?;
         send.write_chunk(encoded).await?;
         send.finish().await?;
@@ -75,56 +70,59 @@ pub async fn send_envelope_on_session_timeout(
     })?
 }
 
-/// Accepts and decodes the next length-prefixed [`RelayEnvelope`] using [`DEFAULT_ENVELOPE_TIMEOUT`].
+/// Accepts and decodes the next `NXRL` [`RelayEnvelope`] using [`DEFAULT_ENVELOPE_TIMEOUT`].
 ///
 /// # Errors
 ///
-/// Returns [`NexarError`] on session close, oversized length prefix, timeout, or decode error.
+/// Returns [`NexarError`] on session close, oversized frame, timeout, or decode error.
 pub async fn recv_envelope_on_session(session: &Session) -> Result<RelayEnvelope> {
     let incoming = session.accept_uni().await?;
     read_envelope_from_stream_timeout(incoming.stream, DEFAULT_ENVELOPE_TIMEOUT).await
 }
 
-/// Reads and decodes one length-prefixed [`RelayEnvelope`] using [`DEFAULT_ENVELOPE_TIMEOUT`].
+/// Reads and decodes one `NXRL` [`RelayEnvelope`] using [`DEFAULT_ENVELOPE_TIMEOUT`].
 ///
 /// # Errors
 ///
-/// Returns [`NexarError`] on truncation, oversized length prefix, trailing bytes, timeout, or decode error.
+/// Returns [`NexarError`] on empty stream, oversized frame, timeout, or decode error.
 pub async fn read_envelope_from_stream(recv: Box<dyn RecvStream>) -> Result<RelayEnvelope> {
     read_envelope_from_stream_timeout(recv, DEFAULT_ENVELOPE_TIMEOUT).await
 }
 
-/// Reads and decodes one length-prefixed [`RelayEnvelope`] from `recv`, bounded by `timeout`.
+/// Reads and decodes one `NXRL` [`RelayEnvelope`] from `recv`, bounded by `timeout`.
 ///
 /// # Errors
 ///
-/// Returns [`NexarError`] on truncation, oversized length prefix, trailing bytes, timeout, or decode error.
+/// Returns [`NexarError`] on empty stream, oversized frame, timeout, or decode error.
 pub async fn read_envelope_from_stream_timeout(
     mut recv: Box<dyn RecvStream>,
     timeout: Duration,
 ) -> Result<RelayEnvelope> {
+    const READ_CHUNK_BYTES: usize = 64 * 1024;
     let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
     tokio::time::timeout(timeout, async {
-        let len_bytes = recv.read_exact(4).await?;
-        let arr: [u8; 4] = len_bytes
-            .as_ref()
-            .try_into()
-            .map_err(|_| NexarError::DecodeFailed("truncated envelope length prefix".into()))?;
-        let body_len = usize::try_from(u32::from_le_bytes(arr))
-            .map_err(|_| NexarError::DecodeFailed("envelope wire length overflows usize".into()))?;
-        if body_len > MAX_ENVELOPE_WIRE_BYTES {
-            return Err(NexarError::FrameTooLarge {
-                len: body_len as u64,
-                max: MAX_ENVELOPE_WIRE_BYTES as u64,
-            });
+        let mut buf = Vec::new();
+        loop {
+            let remaining = MAX_ENVELOPE_WIRE_BYTES.saturating_sub(buf.len());
+            let max_read = remaining.saturating_add(1).min(READ_CHUNK_BYTES);
+            let Some(chunk) = recv.read_chunk(max_read).await? else {
+                break;
+            };
+            let next_len = buf.len().saturating_add(chunk.len());
+            if next_len > MAX_ENVELOPE_WIRE_BYTES {
+                return Err(NexarError::FrameTooLarge {
+                    len: next_len as u64,
+                    max: MAX_ENVELOPE_WIRE_BYTES as u64,
+                });
+            }
+            buf.extend_from_slice(&chunk);
         }
-        let body = recv.read_exact(body_len).await?;
-        if recv.read_chunk(1).await?.is_some() {
+        if buf.is_empty() {
             return Err(NexarError::DecodeFailed(
-                "unexpected trailing bytes after relay envelope stream frame".into(),
+                "empty relay envelope stream".into(),
             ));
         }
-        RelayEnvelope::decode(&body)
+        RelayEnvelope::decode(&buf)
     })
     .await
     .map_err(|_| NexarError::Timeout {
@@ -264,7 +262,6 @@ impl UpstreamFailover {
     /// Returns the last transport/session error if every configured gateway fails.
     pub async fn send_with_failover(&self, env: RelayEnvelope) -> Result<PeerId> {
         let _send_guard = self.send_lock.lock().await;
-        lock(&self.inflight).record(env.clone());
         let (start_idx, snapshot) = {
             let list = lock(&self.upstreams);
             (*lock(&self.active_idx), list.clone())
@@ -272,6 +269,7 @@ impl UpstreamFailover {
         if snapshot.is_empty() {
             return Err(NexarError::Closed);
         }
+        lock(&self.inflight).record(env.clone());
 
         let mut last_err = NexarError::Closed;
         for offset in 0..snapshot.len() {
@@ -282,13 +280,23 @@ impl UpstreamFailover {
             if offset == 0 {
                 match send_envelope_on_session(session.as_ref(), &env).await {
                     Ok(()) => return Ok(*peer),
-                    Err(err) => last_err = err,
+                    Err(err) => {
+                        if !err.is_retryable() && !err.is_peer_closed() {
+                            lock(&self.inflight).acknowledge(&env.header.id);
+                            return Err(err);
+                        }
+                        last_err = err;
+                    }
                 }
             } else {
                 let batch = lock(&self.inflight).replay_batch();
                 let mut ok = true;
                 for item in &batch {
                     if let Err(err) = send_envelope_on_session(session.as_ref(), item).await {
+                        if !err.is_retryable() && !err.is_peer_closed() {
+                            lock(&self.inflight).acknowledge(&item.header.id);
+                            return Err(err);
+                        }
                         last_err = err;
                         ok = false;
                         break;

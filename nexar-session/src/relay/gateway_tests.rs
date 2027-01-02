@@ -20,11 +20,12 @@ use nexar_core::{
 use tokio::sync::mpsc;
 
 use super::{
-    GatewayBridge, UpstreamFailover, current_time_ms, read_envelope_from_stream_timeout,
-    recv_envelope_on_session, send_envelope_on_session,
+    GatewayBridge, UpstreamFailover, current_time_ms, read_envelope_from_stream,
+    read_envelope_from_stream_timeout, recv_envelope_on_session, send_envelope_on_session,
 };
+use crate::dispatch::{DispatcherConfig, ProtocolId, SessionDispatcher};
 use crate::relay::crypto::{MemoryKeyResolver, RelayIdentity, sign_envelope};
-use crate::relay::envelope::{RelayEnvelope, RelayHeader, RelayTarget};
+use crate::relay::envelope::{MAX_ENVELOPE_PAYLOAD_BYTES, RelayEnvelope, RelayHeader, RelayTarget};
 use crate::relay::router::RelayRouter;
 use crate::relay::router_types::RelayConfig;
 use crate::relay::topic::{Topic, TopicFilter};
@@ -276,7 +277,7 @@ async fn stream_read_timeout_and_malformed_frame_does_not_drop_session() {
         .open_uni(TrafficClass::Control, Priority::CONTROL)
         .await
         .unwrap();
-    bad.write_chunk(Bytes::from_static(&[4, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF]))
+    bad.write_chunk(Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]))
         .await
         .unwrap();
     bad.finish().await.unwrap();
@@ -352,4 +353,85 @@ async fn upstream_failover_serializes_concurrent_callers_and_errors_when_all_dow
         seen.insert(got.header.id);
     }
     assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn dispatcher_routes_uni_relay_envelope_end_to_end() {
+    let p_a = PeerId::from_spki_sha256([1; 32]);
+    let p_b = PeerId::from_spki_sha256([2; 32]);
+    let (ca, cb) = PipeConn::pair(p_a, p_b);
+    let sa = make_session(ca, 21);
+    let sb = make_session(cb, 21);
+
+    let cfg = DispatcherConfig {
+        enable_uni: true,
+        enable_ping: false,
+        ..DispatcherConfig::default()
+    };
+    let dispatcher = SessionDispatcher::start(sb, cfg).unwrap();
+    let mut relay_rx = dispatcher.register_uni(ProtocolId::RELAY, 4).unwrap();
+
+    let origin = RelayIdentity::generate(p_a).unwrap();
+    let env = signed(&origin, "dispatch/test", 42);
+    send_envelope_on_session(&sa, &env).await.unwrap();
+
+    let incoming = tokio::time::timeout(Duration::from_secs(2), relay_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let got = read_envelope_from_stream(incoming.stream).await.unwrap();
+    assert_eq!(got.header.id, env.header.id);
+    assert_eq!(got.payload.as_ref(), &[42]);
+    dispatcher.shutdown();
+}
+
+#[tokio::test]
+async fn upstream_failover_drops_non_retryable_error_without_failover() {
+    let p_orig = PeerId::from_spki_sha256([1; 32]);
+    let gw1 = PeerId::from_spki_sha256([10; 32]);
+    let gw2 = PeerId::from_spki_sha256([20; 32]);
+    let origin = RelayIdentity::generate(p_orig).unwrap();
+
+    let (cli1, srv1) = PipeConn::pair(p_orig, gw1);
+    let (cli2, srv2) = PipeConn::pair(p_orig, gw2);
+    let failover = UpstreamFailover::new(
+        vec![(gw1, make_session(cli1, 31)), (gw2, make_session(cli2, 32))],
+        8,
+    )
+    .unwrap();
+    let srv1_s = make_session(srv1, 31);
+    let srv2_s = make_session(srv2, 32);
+
+    let now = current_time_ms();
+    let hdr = RelayHeader::new(
+        origin.peer_id(),
+        RelayTarget::Topic(Topic::parse("big/err").unwrap()),
+        8,
+        now,
+        now + 60_000,
+        Priority::CONTROL,
+    )
+    .unwrap();
+    let bad =
+        RelayEnvelope::new_unsigned(hdr, Bytes::from(vec![0u8; MAX_ENVELOPE_PAYLOAD_BYTES + 1]));
+    let err = failover.send_with_failover(bad).await.unwrap_err();
+    assert!(matches!(err, NexarError::FrameTooLarge { .. }));
+    assert_eq!(failover.active_peer().unwrap(), gw1);
+    assert_eq!(failover.inflight_len(), 0);
+
+    let good = signed(&origin, "ok/after", 9);
+    assert_eq!(
+        failover.send_with_failover(good.clone()).await.unwrap(),
+        gw1
+    );
+    let got = tokio::time::timeout(Duration::from_secs(2), recv_envelope_on_session(&srv1_s))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.header.id, good.header.id);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), recv_envelope_on_session(&srv2_s))
+            .await
+            .is_err()
+    );
 }

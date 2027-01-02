@@ -293,3 +293,59 @@ fn forged_envelope_cannot_poison_seen_cache_and_reconnect_guard_holds() {
     );
     assert!(router.remove_peer_link_if_same(&p, &new_tx));
 }
+
+#[test]
+fn unicast_sent_zero_does_not_poison_seen_cache_and_allows_retry() {
+    for verify_sig in [true, false] {
+        let origin = RelayIdentity::generate(peer(1)).unwrap();
+        let target = peer(99);
+        let hop = peer(2);
+        let resolver = Arc::new(MemoryKeyResolver::new());
+        resolver.insert(origin.peer_id(), origin.verifying_key());
+
+        let cfg = RelayConfig {
+            verify_signatures_on_forward: verify_sig,
+            ..RelayConfig::default()
+        };
+        let router = RelayRouter::new(peer(10), cfg, resolver).unwrap();
+
+        let hdr = RelayHeader::new(
+            origin.peer_id(),
+            RelayTarget::Peer(target),
+            4,
+            10,
+            500,
+            Priority::INTERACTIVE,
+        )
+        .unwrap();
+        let mut env = RelayEnvelope::new_unsigned(hdr, Bytes::from_static(b"retry"));
+        sign_envelope(&origin, &mut env).unwrap();
+
+        // Missing link -> Unroutable, must not commit SeenCache.
+        assert_eq!(
+            router.publish_local(env.clone(), 100).dropped_reason,
+            Some(DropReason::Unroutable)
+        );
+
+        // Full link -> Unroutable (sent == 0), must not commit SeenCache.
+        let (tx, mut rx) = mpsc::channel(1);
+        router.add_peer_link(hop, tx.clone());
+        router.add_peer_route(target, hop);
+        tx.try_send(env.clone()).unwrap();
+        assert_eq!(
+            router.publish_local(env.clone(), 100).dropped_reason,
+            Some(DropReason::Unroutable)
+        );
+
+        // Drain link -> retry of the exact same EnvelopeId succeeds.
+        let _ = rx.try_recv().unwrap();
+        assert_eq!(router.publish_local(env.clone(), 100).forwarded_peers, 1);
+        assert_eq!(rx.try_recv().unwrap().header.id, env.header.id);
+
+        // Subsequent copy is now rejected as Duplicate.
+        assert_eq!(
+            router.publish_local(env, 100).dropped_reason,
+            Some(DropReason::Duplicate)
+        );
+    }
+}

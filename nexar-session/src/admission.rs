@@ -163,7 +163,7 @@ impl AdmissionConfig {
 /// Normalized key used for per-source pre-authentication rate limiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IpRateKey {
-    /// IPv4 or IPv6 source address (IPv4-mapped IPv6 normalized to IPv4).
+    /// IPv4 or IPv6 `/64` prefix source address (IPv4-mapped IPv6 normalized to IPv4).
     Socket(IpAddr),
     /// Local Unix domain socket peer bucket.
     Unix,
@@ -178,7 +178,14 @@ impl IpRateKey {
         match addr {
             PeerAddr::Socket(sock) => {
                 let ip = match sock.ip() {
-                    IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+                    IpAddr::V6(v6) => {
+                        if let Some(v4) = v6.to_ipv4_mapped() {
+                            IpAddr::V4(v4)
+                        } else {
+                            let [a, b, c, d, ..] = v6.segments();
+                            IpAddr::V6(std::net::Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+                        }
+                    }
                     IpAddr::V4(v4) => IpAddr::V4(v4),
                 };
                 Self::Socket(ip)
