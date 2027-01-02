@@ -165,7 +165,6 @@ pub(crate) async fn dispatch_call(
             };
             let handler_fut = handler(ctx, req);
             run_unary_response(send, max_msg, deadline, cancel, shutdown, handler_fut).await;
-            let _ = recv.stop(RPC_CANCEL_CODE);
         }
         RouteHandler::ClientStream(handler) => {
             let req_stream = RpcRecvStream::new(recv, None, max_msg, deadline);
@@ -183,7 +182,6 @@ pub(crate) async fn dispatch_call(
             let (writer, rx) = RpcServerWriter::channel(WRITER_QUEUE_CAP, max_msg, cancel.clone());
             let handler_fut = handler(ctx, req, writer);
             run_stream_call(send, rx, max_msg, deadline, cancel, shutdown, handler_fut).await;
-            let _ = recv.stop(RPC_CANCEL_CODE);
         }
         RouteHandler::BidiStream(handler) => {
             let req_stream = RpcRecvStream::new(recv, None, max_msg, deadline);

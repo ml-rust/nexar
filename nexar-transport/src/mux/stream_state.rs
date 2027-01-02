@@ -92,6 +92,17 @@ impl SendStreamState {
             .stop_code
     }
 
+    pub(crate) fn conn_closed_err(&self) -> Option<NexarError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .conn_closed
+            .as_ref()
+            .map(|reason| NexarError::PeerDisconnected {
+                reason: reason.clone(),
+            })
+    }
+
     pub(crate) fn stop_or_closed_err(&self) -> Option<NexarError> {
         let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(code) = st.stop_code {
@@ -275,14 +286,16 @@ impl RecvStreamState {
         st.window_remaining = st.window_remaining.saturating_add(delta);
     }
 
-    pub(crate) fn mark_stopped_and_drain(&self) {
-        let dropped = {
+    pub(crate) fn mark_stopped_and_drain(&self) -> bool {
+        let (was_eof, dropped) = {
             let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let was_eof = st.eof;
             st.stopped = true;
-            drain_queue_bytes(&mut st.queue)
+            (was_eof, drain_queue_bytes(&mut st.queue))
         };
         self.conn_recv.release_and_replenish(dropped, &self.writer);
         self.notify.notify_waiters();
+        was_eof
     }
 
     pub(crate) fn release_consumed(&self, bytes: usize) {

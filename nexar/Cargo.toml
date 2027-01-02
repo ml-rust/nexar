@@ -16,12 +16,27 @@ fleet = ["http-tunnel"]
 cluster = ["fleet", "dep:nexar-cluster"]
 ipc = ["nexar-transport/ipc"]
 http-tunnel = ["nexar-transport/http-tunnel"]
-full = ["fleet", "cluster", "ipc", "http-tunnel"]
+codec-json = ["nexar-session/codec-json"]
+codec-postcard = ["nexar-session/codec-postcard"]
+codec-rkyv = ["nexar-session/codec-rkyv"]
+compress-lz4 = ["nexar-session/compress-lz4"]
+compress-zstd = ["nexar-session/compress-zstd"]
+full = [
+    "fleet",
+    "cluster",
+    "ipc",
+    "http-tunnel",
+    "codec-json",
+    "codec-postcard",
+    "codec-rkyv",
+    "compress-lz4",
+    "compress-zstd",
+]
 
 [dependencies]
 nexar-cluster = { workspace = true, optional = true }
 nexar-core.workspace = true
-nexar-session.workspace = true
+nexar-session = { workspace = true, default-features = false }
 nexar-transport.workspace = true
 
 [dev-dependencies]
@@ -32,7 +47,7 @@ cyphr-keys = { workspace = true, features = ["std"] }
 cyphr-pki = { workspace = true, features = ["std"] }
 cyphr-primitives = { workspace = true, features = ["std", "blake3"] }
 nexar-sim.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true
@@ -44,10 +59,12 @@ harness = false
 [[bench]]
 name = "fleet_slo"
 harness = false
+required-features = ["compress-lz4", "compress-zstd"]
 
 [[bench]]
 name = "fleet_real"
 harness = false
+required-features = ["compress-lz4"]
 
 [[bench]]
 name = "cluster_collectives"

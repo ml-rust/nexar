@@ -151,7 +151,7 @@ where
     }
 }
 
-/// UTF-8 JSON codec backed by `serde_json`.
+/// UTF-8 JSON codec backed by `sonic-rs`.
 #[cfg(feature = "codec-json")]
 pub struct JsonCodec;
 
@@ -172,13 +172,13 @@ where
     T: serde::Serialize + serde::de::DeserializeOwned,
 {
     fn encode(value: &T) -> Result<Bytes, RpcError> {
-        let vec = serde_json::to_vec(value)
+        let vec = sonic_rs::to_vec(value)
             .map_err(|err| RpcError::Codec(format!("json encode failed: {err}")))?;
         Ok(Bytes::from(vec))
     }
 
     fn decode(bytes: &[u8]) -> Result<T, RpcError> {
-        serde_json::from_slice::<T>(bytes)
+        sonic_rs::from_slice::<T>(bytes)
             .map_err(|err| RpcError::Codec(format!("json decode failed: {err}")))
     }
 }

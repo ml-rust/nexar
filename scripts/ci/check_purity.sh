@@ -53,12 +53,27 @@ FORBIDDEN_DEPS=(
     openssl-sys
     cmake
     bindgen
+    serde_json
 )
 
 FLEET_FORBIDDEN_DEPS=(
     nexar-cluster
     nexar-rdma
     nexar-nccl
+    sonic-rs
+    postcard
+    rkyv
+    lz4_flex
+    ruzstd
+    signal-hook-registry
+)
+
+FLEET_FORBIDDEN_TOKIO_FEATURES=(
+    full
+    process
+    signal
+    io-std
+    rt-multi-thread
 )
 
 ASYNC_RUNTIMES=(
@@ -177,6 +192,15 @@ if [[ "$INCLUDE_FACADE" -eq 1 ]]; then
     check_tree_absent "nexar" "normal,build" "nexar[fleet]" "--no-default-features --features fleet" "${FORBIDDEN_DEPS[@]}"
     check_tree_absent "nexar" "normal,build" "nexar[fleet]" "--no-default-features --features fleet" "${FLEET_FORBIDDEN_DEPS[@]}"
     check_cc_purity "nexar" "nexar[fleet]" "--no-default-features --features fleet"
+    tokio_features=$(cargo tree -p nexar --no-default-features --features fleet -e normal -i tokio --depth 0 --prefix none --format "{f}")
+    if [[ -n "$tokio_features" ]]; then
+        for feat in "${FLEET_FORBIDDEN_TOKIO_FEATURES[@]}"; do
+            if grep -E "(^|,| )${feat}(,| |$)" <<< "$tokio_features" >/dev/null; then
+                echo "FAIL [nexar[fleet]] (normal): forbidden tokio feature '$feat' enabled (features: '$tokio_features')" >&2
+                FAILED=1
+            fi
+        done
+    fi
     CHECKED_LABELS+=("nexar[full]" "nexar[fleet]")
 fi
 

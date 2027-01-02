@@ -17,8 +17,11 @@ use std::time::Duration;
 use cyphr_core::ResourceLimits;
 use cyphr_pki::CrlFreshnessPolicy;
 use cyphr_tls::{CyphrClientCertVerifier, CyphrServerCertVerifier};
+use nexar_core::{
+    BindAddr, Connection, DialTarget, NexarError, PeerAddr, Priority, Transport, TransportProfile,
+};
 use nexar_transport::{
-    ALPN_NEXAR_QUIC, ALPN_NEXAR_TCP, RevocationNotice, RevokingClientCertVerifier,
+    ALPN_NEXAR_QUIC, ALPN_NEXAR_TCP, QuicTransport, RevocationNotice, RevokingClientCertVerifier,
     RevokingServerCertVerifier,
 };
 use rustls::client::danger::ServerCertVerifier;
@@ -194,4 +197,58 @@ fn malformed_der_rejected_fail_closed_in_verifiers() {
         sv.verify_server_cert(&garbage, &[], &server_name(), &[], unix)
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn quic_transport_revoked_peer_maps_to_auth_failed() {
+    let fx = TestFixture::new();
+    let srv_tx = QuicTransport::new(fx.server_cfg(ALPN_NEXAR_QUIC));
+    let cli_tx = QuicTransport::new(fx.client_cfg(ALPN_NEXAR_QUIC));
+
+    let ep = srv_tx
+        .bind(
+            BindAddr::Socket((Ipv4Addr::LOCALHOST, 0).into()),
+            TransportProfile::default(),
+        )
+        .await
+        .unwrap();
+    let PeerAddr::Socket(srv_addr) = ep.local_addr() else {
+        panic!("expected socket addr");
+    };
+
+    fx.server_revocation.revoke_peer(fx.client_peer_id);
+
+    let srv_task = tokio::spawn(async move {
+        let _ = timeout(TEST_TIMEOUT, ep.accept()).await;
+        ep.close();
+    });
+
+    let target = DialTarget::Socket {
+        addr: srv_addr,
+        server_name: SERVER_DNS.into(),
+    };
+    let err = match timeout(
+        TEST_TIMEOUT,
+        cli_tx.dial_quic(target, TransportProfile::default()),
+    )
+    .await
+    .unwrap()
+    {
+        Err(err) => err,
+        Ok(conn) => match timeout(TEST_TIMEOUT, conn.open_bi(Priority::CONTROL))
+            .await
+            .unwrap()
+        {
+            Err(err) => err,
+            Ok(_) => timeout(TEST_TIMEOUT, conn.closed()).await.unwrap(),
+        },
+    };
+    let _ = srv_task.await;
+
+    assert!(
+        matches!(err, NexarError::AuthFailed(_)),
+        "expected AuthFailed for revoked QUIC peer, got {err:?}"
+    );
+    assert!(err.is_auth_error());
+    assert!(!err.is_retryable());
 }

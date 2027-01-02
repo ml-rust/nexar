@@ -64,6 +64,9 @@ jobs:
       - name: Run tests (workspace)
         run: cargo nextest run --workspace
 
+      - name: Run tests (nexar-session all-features)
+        run: cargo nextest run -p nexar-session --all-features
+
       - name: Run tests (nexar fleet)
         run: cargo nextest run -p nexar --no-default-features --features fleet
 

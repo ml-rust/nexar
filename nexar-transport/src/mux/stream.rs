@@ -184,15 +184,24 @@ impl SendStream for MuxSendStream {
             if self.finished {
                 return Ok(());
             }
-            if let Some(err) = self.state.stop_or_closed_err() {
+            if let Some(err) = self.state.conn_closed_err() {
+                self.reset = true;
                 self.mark_closed();
                 self.table.remove_send(self.stream_id);
                 return Err(err);
+            }
+            if self.state.stop_code().is_some() {
+                self.finished = true;
+                self.table.remove_send(self.stream_id);
+                self.mark_closed();
+                return Ok(());
             }
             let fin = Frame::empty(FrameKind::Fin, self.priority, self.stream_id);
             let res = self.writer.enqueue(fin).await;
             if res.is_ok() {
                 self.finished = true;
+            } else {
+                self.reset = true;
             }
             self.table.remove_send(self.stream_id);
             self.mark_closed();
@@ -408,7 +417,7 @@ impl RecvStream for MuxRecvStream {
         }
         self.stopped = true;
         self.release_pending();
-        self.state.mark_stopped_and_drain();
+        let _ = self.state.mark_stopped_and_drain();
         self.table.remove_recv(self.stream_id);
         self.writer.remove_stream_window(self.stream_id);
         self.mark_closed();
@@ -427,10 +436,12 @@ impl Drop for MuxRecvStream {
     fn drop(&mut self) {
         self.release_pending();
         if !self.eof && !self.stopped && !self.terminated {
-            self.state.mark_stopped_and_drain();
-            let _ = self
-                .writer
-                .try_enqueue(Frame::stop_sending(self.stream_id, 0));
+            let was_eof = self.state.mark_stopped_and_drain();
+            if !was_eof {
+                let _ = self
+                    .writer
+                    .try_enqueue(Frame::stop_sending(self.stream_id, 0));
+            }
         }
         self.writer.remove_stream_window(self.stream_id);
         self.table.remove_recv(self.stream_id);

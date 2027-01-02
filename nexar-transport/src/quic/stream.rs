@@ -7,7 +7,15 @@ use bytes::Bytes;
 use nexar_core::{
     BiStream, BoxFuture, NexarError, Priority, RecvStream, Result, SendStream, SplitBiStream,
 };
-use quinn::VarInt;
+use quinn::{TransportErrorCode, VarInt};
+
+pub(crate) const CRYPTO_ERROR_MIN: u64 = 0x0100;
+pub(crate) const CRYPTO_ERROR_MAX: u64 = 0x01ff;
+
+pub(crate) fn is_crypto_error(code: TransportErrorCode) -> bool {
+    let raw = u64::from(code);
+    (CRYPTO_ERROR_MIN..=CRYPTO_ERROR_MAX).contains(&raw)
+}
 
 /// Outbound QUIC stream adapter tracking bytes sent and close accounting.
 pub struct QuicSendStream {
@@ -263,8 +271,18 @@ pub(crate) fn make_bi_stream(
 }
 
 pub(crate) fn map_conn_err(err: quinn::ConnectionError) -> NexarError {
-    NexarError::PeerDisconnected {
-        reason: err.to_string(),
+    match err {
+        quinn::ConnectionError::ConnectionClosed(ref frame)
+            if is_crypto_error(frame.error_code) =>
+        {
+            NexarError::AuthFailed(err.to_string())
+        }
+        quinn::ConnectionError::TransportError(ref te) if is_crypto_error(te.code) => {
+            NexarError::AuthFailed(err.to_string())
+        }
+        other => NexarError::PeerDisconnected {
+            reason: other.to_string(),
+        },
     }
 }
 
@@ -326,5 +344,62 @@ mod tests {
 
         assert_eq!(varint_to_u32(VarInt::from_u32(99)), 99);
         assert_eq!(varint_to_u32(VarInt::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn map_conn_err_classifies_crypto_errors_as_auth_failed() {
+        let crypto_code = TransportErrorCode::crypto(0x2a); // TLS alert 42 (bad_certificate)
+        assert!(is_crypto_error(crypto_code));
+        assert!(is_crypto_error(TransportErrorCode::crypto(0x00)));
+        assert!(is_crypto_error(TransportErrorCode::crypto(0xff)));
+        assert!(!is_crypto_error(TransportErrorCode::INTERNAL_ERROR));
+
+        let closed_crypto = map_conn_err(quinn::ConnectionError::ConnectionClosed(
+            quinn_proto::ConnectionClose {
+                error_code: crypto_code,
+                frame_type: None,
+                reason: Bytes::from_static(b"bad cert"),
+            },
+        ));
+        assert!(matches!(closed_crypto, NexarError::AuthFailed(_)));
+        assert!(closed_crypto.is_auth_error());
+        assert!(!closed_crypto.is_retryable());
+
+        let transport_crypto = map_conn_err(quinn::ConnectionError::TransportError(
+            quinn_proto::TransportError {
+                code: crypto_code,
+                frame: None,
+                reason: "tls alert".into(),
+            },
+        ));
+        assert!(matches!(transport_crypto, NexarError::AuthFailed(_)));
+        assert!(transport_crypto.is_auth_error());
+        assert!(!transport_crypto.is_retryable());
+
+        let closed_non_crypto = map_conn_err(quinn::ConnectionError::ConnectionClosed(
+            quinn_proto::ConnectionClose {
+                error_code: TransportErrorCode::NO_ERROR,
+                frame_type: None,
+                reason: Bytes::from_static(b"bye"),
+            },
+        ));
+        assert!(matches!(
+            closed_non_crypto,
+            NexarError::PeerDisconnected { .. }
+        ));
+        assert!(!closed_non_crypto.is_auth_error());
+
+        let transport_non_crypto = map_conn_err(quinn::ConnectionError::TransportError(
+            quinn_proto::TransportError {
+                code: TransportErrorCode::INTERNAL_ERROR,
+                frame: None,
+                reason: "internal".into(),
+            },
+        ));
+        assert!(matches!(
+            transport_non_crypto,
+            NexarError::PeerDisconnected { .. }
+        ));
+        assert!(!transport_non_crypto.is_auth_error());
     }
 }

@@ -9,8 +9,8 @@ repository.workspace = true
 readme = "../README.md"
 
 [features]
-default = ["codec-json", "codec-postcard", "codec-rkyv", "compress-lz4", "compress-zstd"]
-codec-json = ["dep:serde", "dep:serde_json"]
+default = []
+codec-json = ["dep:serde", "dep:sonic-rs"]
 codec-postcard = ["dep:serde", "dep:postcard"]
 codec-rkyv = ["dep:rkyv"]
 compress-lz4 = ["dep:lz4_flex"]
@@ -27,8 +27,8 @@ postcard = { workspace = true, optional = true }
 rkyv = { workspace = true, optional = true }
 ruzstd = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
-tokio.workspace = true
+sonic-rs = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
@@ -38,6 +38,7 @@ cyphr-pki = { workspace = true, features = ["std"] }
 cyphr-tls = { workspace = true, features = ["std"] }
 nexar-sim.workspace = true
 nexar-transport = { workspace = true, features = ["http-tunnel", "ipc"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

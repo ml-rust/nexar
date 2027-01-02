@@ -20,11 +20,12 @@ nexar-core.workspace = true
 nexar-session.workspace = true
 nexar-transport.workspace = true
 rustls-pki-types.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
 nexar-sim.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

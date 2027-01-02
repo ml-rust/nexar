@@ -285,7 +285,11 @@ async fn quic_rejects_untrusted_revoked_and_oversized_cert_peers() {
         let closed = tokio::time::timeout(TEST_TIMEOUT, conn.closed())
             .await
             .expect("untrusted client must observe server close");
-        assert!(closed.is_peer_closed());
+        assert!(
+            closed.is_auth_error(),
+            "expected auth error, got: {closed:?}"
+        );
+        assert!(!closed.is_retryable());
     }
 
     // Revoked peer.
@@ -307,7 +311,11 @@ async fn quic_rejects_untrusted_revoked_and_oversized_cert_peers() {
         let closed = tokio::time::timeout(TEST_TIMEOUT, conn.closed())
             .await
             .expect("revoked client must observe server close");
-        assert!(closed.is_peer_closed());
+        assert!(
+            closed.is_auth_error(),
+            "expected auth error, got: {closed:?}"
+        );
+        assert!(!closed.is_retryable());
     }
     ep.close();
 

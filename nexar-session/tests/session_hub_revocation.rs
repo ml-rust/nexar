@@ -21,12 +21,14 @@ use nexar_core::{
     PROTOCOL_VERSION, PeerAddr, PeerClaims, SessionId, TrafficClass, Transport, TransportProfile,
 };
 use nexar_session::{
-    AdmissionConfig, HubEvent, REVOKED_CLOSE_CODE, RateLimitConfig, Session, SessionConfig,
-    SessionHub, SessionHubConfig,
+    AdmissionConfig, BackoffPolicy, HubEvent, REVOKED_CLOSE_CODE, RateLimitConfig, Session,
+    SessionClient, SessionClientConfig, SessionConfig, SessionEvent, SessionHub, SessionHubConfig,
+    StaticEndpointResolver,
 };
 use nexar_sim::SimNetwork;
 use nexar_transport::{
-    ALPN_NEXAR_TCP, RevocationHub, TcpTlsTransport, TlsConfig, TlsIdentity, current_unix_secs,
+    ALPN_NEXAR_QUIC, ALPN_NEXAR_TCP, QuicTransport, RevocationHub, TcpTlsTransport, TlsConfig,
+    TlsIdentity, current_unix_secs,
 };
 use tokio::sync::broadcast;
 
@@ -369,5 +371,127 @@ async fn intermediate_cert_peer_revocation_evicts_under_100ms() {
             .await
             .is_err()
     );
+    hub.drain(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn quic_session_client_stops_on_revoked_cert_without_retry() {
+    let now = current_unix_secs();
+    let ca = ClusterCa::generate(
+        "quic-rev-ca",
+        KeyAlgorithm::Ed25519,
+        now - 3600,
+        now + 3600,
+        &OsCsprng,
+    )
+    .unwrap();
+    let issue = |dns: &str| {
+        let req = LeafCertRequest::new(dns, now - 1800, now + 1800)
+            .with_dns_san(dns)
+            .with_server_auth(true)
+            .with_client_auth(true);
+        ca.issue_leaf(&req, KeyAlgorithm::Ed25519, &OsCsprng)
+            .unwrap()
+    };
+    let srv_leaf = issue(SERVER_DNS);
+    let cli_leaf = issue(CLIENT_DNS);
+    let cli_peer_id = PeerId::from_spki_sha256(cli_leaf.cert.spki_sha256());
+
+    let mk_id = |leaf: &cyphr_pki::IssuedCertificate| {
+        Arc::new(
+            TlsIdentity::from_pkcs8(
+                vec![leaf.cert.der().to_vec()],
+                leaf.key_pkcs8_der.as_ref().unwrap(),
+            )
+            .unwrap(),
+        )
+    };
+    let srv_id = mk_id(&srv_leaf);
+    let cli_id = mk_id(&cli_leaf);
+    let rev = Arc::new(RevocationHub::empty());
+    let ver = Arc::new(
+        PeerIdentityVerifier::new(
+            TrustPolicy::PrivateCa {
+                anchors: vec![ca.trust_anchor()],
+            },
+            ResourceLimits::default(),
+        )
+        .unwrap()
+        .with_crl_store(rev.crl_store()),
+    );
+    let srv_tls = TlsConfig::new(srv_id, Arc::clone(&ver), Arc::clone(&rev))
+        .with_alpn_protocols(vec![ALPN_NEXAR_QUIC.to_vec()]);
+    let cli_tls = TlsConfig::new(cli_id, ver, Arc::clone(&rev))
+        .with_alpn_protocols(vec![ALPN_NEXAR_QUIC.to_vec()]);
+
+    let srv_tx = QuicTransport::new(srv_tls);
+    let cli_tx: Arc<dyn Transport> = Arc::new(QuicTransport::new(cli_tls));
+
+    let ep = srv_tx
+        .bind(
+            BindAddr::Socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            TransportProfile::default(),
+        )
+        .await
+        .unwrap();
+    let PeerAddr::Socket(addr) = ep.local_addr() else {
+        panic!("expected socket addr");
+    };
+    let mut hub_cfg = SessionHubConfig::new(caps());
+    hub_cfg.admission = unlimited_admission();
+    hub_cfg.revocation = Some(Arc::clone(&rev));
+    let hub = SessionHub::start(ep, hub_cfg).unwrap();
+
+    // Revoke client before it connects.
+    rev.revoke_peer(cli_peer_id);
+
+    let resolver = Arc::new(StaticEndpointResolver::from_targets(vec![
+        DialTarget::Socket {
+            addr,
+            server_name: SERVER_DNS.into(),
+        },
+    ]));
+    let metrics = Arc::new(AtomicMetrics::new());
+    let client_cfg = SessionClientConfig {
+        session: SessionConfig::fleet(),
+        backoff: BackoffPolicy {
+            stop_on_auth_error: true,
+            ..BackoffPolicy::default()
+        },
+        metrics: metrics.clone(),
+        ..SessionClientConfig::default()
+    };
+    let client = SessionClient::start_active(cli_tx, resolver, caps(), client_cfg).unwrap();
+    let mut events = client.subscribe_events();
+
+    let mut saw_auth_rejected = false;
+    let mut saw_backoff = false;
+    let mut saw_stopped = false;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            match events.recv().await {
+                Ok(SessionEvent::AuthRejected { .. }) => saw_auth_rejected = true,
+                Ok(SessionEvent::BackoffScheduled { .. }) => saw_backoff = true,
+                Ok(SessionEvent::Stopped) => {
+                    saw_stopped = true;
+                    break;
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(err) => panic!("client event channel closed: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("SessionClient must fail fast on revoked QUIC cert");
+
+    assert!(saw_auth_rejected, "expected SessionEvent::AuthRejected");
+    assert!(saw_stopped, "expected SessionEvent::Stopped");
+    assert!(
+        !saw_backoff,
+        "expected no backoff retry on fatal auth error"
+    );
+    assert!(metrics.snapshot().auth_errors >= 1);
+
+    client.shutdown_wait().await;
     hub.drain(Duration::from_secs(1)).await;
 }

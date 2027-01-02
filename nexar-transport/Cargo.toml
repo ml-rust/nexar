@@ -32,12 +32,13 @@ quinn-proto.workspace = true
 rustix = { workspace = true, optional = true }
 rustls.workspace = true
 rustls-pki-types.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 nexar-sim.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

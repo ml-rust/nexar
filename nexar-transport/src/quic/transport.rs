@@ -11,12 +11,13 @@ use nexar_core::{
     BindAddr, BoxFuture, Connection, DialTarget, Endpoint, NexarError, PeerAddr, Result, Transport,
     TransportKind, TransportProfile,
 };
-use quinn::{TransportErrorCode, VarInt};
+use quinn::VarInt;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::quic::connection::{QuicConnection, QuicCounters, verify_and_wrap_connection};
 use crate::quic::early::{EarlyQuicConnection, EarlyState, ZeroRttState};
+use crate::quic::stream::is_crypto_error;
 use crate::quic::tuning::build_transport_config;
 use crate::tls::{
     ALPN_NEXAR_QUIC, TlsConfig, build_quic_endpoint_config, build_quinn_server_config,
@@ -24,8 +25,6 @@ use crate::tls::{
 
 const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 const ACCEPT_QUEUE_CAPACITY: usize = 64;
-const CRYPTO_ERROR_MIN: u64 = 0x0100;
-const CRYPTO_ERROR_MAX: u64 = 0x01ff;
 
 #[derive(Default)]
 struct ClientCache {
@@ -441,9 +440,4 @@ pub(crate) fn map_handshake_err(err: quinn::ConnectionError) -> NexarError {
             message: other.to_string(),
         },
     }
-}
-
-fn is_crypto_error(code: TransportErrorCode) -> bool {
-    let raw = u64::from(code);
-    (CRYPTO_ERROR_MIN..=CRYPTO_ERROR_MAX).contains(&raw)
 }
